@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::smpp::client::{spawn_session, BindMode, SmppConfig, SmppEvent, SmppHandle};
 use crate::smpp::codec::{self, EncodingMode, SmppVersion};
+use crate::theme::{self, BtnKind};
 
 const TONS: &[(u8, &str)] = &[
     (0, "未知"),
@@ -16,29 +17,6 @@ const TONS: &[(u8, &str)] = &[
     (5, "字母数字"),
 ];
 const NPIS: &[(u8, &str)] = &[(0, "未知"), (1, "ISDN/E164"), (8, "国内")];
-
-// ---------- 主题色（浅色，对齐 Melrose Labs 风格）----------
-/// 强调色（主按钮/页签选中）
-const ACCENT: egui::Color32 = egui::Color32::from_rgb(0x25, 0x63, 0xEB);
-/// 错误/断开
-const COLOR_ERROR: egui::Color32 = egui::Color32::from_rgb(0xDC, 0x26, 0x26);
-/// 成功/接收
-const COLOR_OK: egui::Color32 = egui::Color32::from_rgb(0x16, 0xA3, 0x4A);
-/// 连接中（警告琥珀）
-const COLOR_WARN: egui::Color32 = egui::Color32::from_rgb(0xD9, 0x77, 0x06);
-/// 次要信息/说明文字（灰）
-const COLOR_MUTED: egui::Color32 = egui::Color32::from_rgb(0x6B, 0x72, 0x80);
-/// 主要文字（深灰）
-const TEXT_DARK: egui::Color32 = egui::Color32::from_rgb(0x1F, 0x29, 0x37);
-/// 未选中命令页签（浅蓝链接）
-const COLOR_LINK: egui::Color32 = egui::Color32::from_rgb(0x3B, 0x82, 0xF6);
-
-// 日志控制台（深色底专用配色）
-const LOG_BG: egui::Color32 = egui::Color32::from_rgb(0x17, 0x1B, 0x22);
-const LOG_ERROR: egui::Color32 = egui::Color32::from_rgb(0xF8, 0x71, 0x71);
-const LOG_OK: egui::Color32 = egui::Color32::from_rgb(0x4A, 0xDE, 0x80);
-const LOG_SEND: egui::Color32 = egui::Color32::from_rgb(0x93, 0xC5, 0xFD);
-const LOG_MUTED: egui::Color32 = egui::Color32::from_rgb(0x9A, 0xA3, 0xB0);
 
 /// 日志条目：文本 + 颜色 + 可复制的 message_id
 struct LogEntry {
@@ -50,58 +28,22 @@ struct LogEntry {
 /// 按日志前缀分级着色（深色底配色）
 fn log_color(text: &str) -> egui::Color32 {
     if text.starts_with("[错误]") || text.starts_with("[断开]") {
-        LOG_ERROR
-    } else if text.starts_with("[发送]") || text.starts_with("[连接]") {
-        LOG_SEND
-    } else if text.starts_with("[接收]") {
-        LOG_OK
+        theme::LOG_ERROR
+    } else if text.starts_with("[发送]")
+        || text.starts_with("[连接]")
+        || text.starts_with("[未成功]")
+    {
+        theme::LOG_SEND
+    } else if text.starts_with("[接收]") || text.starts_with("[状态]") {
+        theme::LOG_OK
     } else {
-        LOG_MUTED
+        theme::LOG_MUTED
     }
 }
 
-/// 大区块：深色加粗标题 + 内容
-fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
-    ui.add_space(4.0);
-    ui.label(egui::RichText::new(title).strong().size(16.0).color(TEXT_DARK));
-    ui.add_space(4.0);
-    body(ui);
-    ui.add_space(8.0);
-}
-
-/// 纵向输入字段：小标签 + 固定宽输入框（caption 为空则省略说明）
-fn vfield(
-    ui: &mut egui::Ui,
-    width: f32,
-    label: &str,
-    caption: &str,
-    secret: bool,
-    text: &mut String,
-    dirty: &mut bool,
-) {
-    ui.vertical(|ui| {
-        ui.label(egui::RichText::new(label).strong().size(11.0).color(TEXT_DARK));
-        let mut edit = egui::TextEdit::singleline(text).desired_width(width);
-        if secret {
-            edit = edit.password(true);
-        }
-        let r = ui.add(edit);
-        if !caption.is_empty() {
-            ui.label(egui::RichText::new(caption).size(10.0).color(COLOR_MUTED));
-        }
-        if r.lost_focus() {
-            *dirty = true;
-        }
-    });
-    ui.add_space(2.0);
-}
-
-/// 统计项：加粗数值 + 灰色说明
-fn stat(ui: &mut egui::Ui, value: &str, caption: &str) {
-    ui.vertical(|ui| {
-        ui.label(egui::RichText::new(value).strong().size(13.0).color(TEXT_DARK));
-        ui.label(egui::RichText::new(caption).size(10.0).color(COLOR_MUTED));
-    });
+/// 输入框样式（统一内边距与宽度）
+fn text_edit<'a>(text: &'a mut String) -> egui::TextEdit<'a> {
+    egui::TextEdit::singleline(text).margin(egui::Margin::symmetric(10, 6))
 }
 
 /// 可持久化字段（不含密码，凭据仅存内存）
@@ -140,6 +82,18 @@ impl CmdSel {
             CmdSel::CancelSm => "CancelSM",
             CmdSel::ReplaceSm => "ReplaceSM",
             CmdSel::BroadcastSm => "BroadcastSM",
+        }
+    }
+
+    /// 页签右侧的一句话说明，降低命令选择成本
+    fn hint(&self) -> &'static str {
+        match self {
+            CmdSel::SubmitSm => "提交短信 · 超长自动分段",
+            CmdSel::DataSm => "数据短信 · 无会话关联",
+            CmdSel::QuerySm => "查询消息投递状态",
+            CmdSel::CancelSm => "按 Message ID 取消",
+            CmdSel::ReplaceSm => "替换已提交的消息内容",
+            CmdSel::BroadcastSm => "广播消息 · 仅 SMPP v5",
         }
     }
 
@@ -382,33 +336,37 @@ impl SmppUi {
 
     /// 顶栏右侧常驻状态摘要：状态胶囊 + host:port + bind 模式
     pub fn header_status(&mut self, ui: &mut egui::Ui) {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let (bg, text) = if self.bound {
-                (COLOR_OK, "Bound")
-            } else if self.connecting {
-                (COLOR_WARN, "Connecting")
-            } else {
-                (COLOR_ERROR, "Unbound")
-            };
-            egui::Frame::default()
-                .fill(bg)
-                .corner_radius(egui::CornerRadius::same(10))
-                .inner_margin(egui::Margin::symmetric(8, 2))
-                .show(ui, |ui| {
-                    ui.label(egui::RichText::new(text).strong().size(11.0).color(egui::Color32::WHITE));
-                });
-            if !self.host.trim().is_empty() {
-                ui.monospace(
-                    egui::RichText::new(format!("{}:{}", self.host.trim(), self.port.trim()))
-                        .color(COLOR_MUTED),
-                );
-            }
-            ui.weak(match self.bind_mode {
+        let (dot, bg, fg, text) = if self.bound {
+            (theme::OK, theme::OK_SOFT, theme::OK_TEXT, "已绑定")
+        } else if self.connecting {
+            (theme::WARN, theme::WARN_SOFT, theme::WARN_TEXT, "连接中")
+        } else {
+            (theme::DANGER, theme::DANGER_SOFT, theme::DANGER_TEXT, "未绑定")
+        };
+        // 连接中时圆点做呼吸动画，明确反馈"正在处理"
+        let dot_alpha = if self.connecting {
+            let t = ui.input(|i| i.time) as f32;
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(60));
+            0.45 + 0.55 * (t * 2.6).sin().abs()
+        } else {
+            1.0
+        };
+        theme::status_pill(ui, text, dot, bg, fg, dot_alpha);
+        if !self.host.trim().is_empty() {
+            theme::chip_mono(
+                ui,
+                &format!("{}:{}", self.host.trim(), self.port.trim()),
+            );
+        }
+        theme::chip(
+            ui,
+            match self.bind_mode {
                 BindMode::Trx => "TRX",
                 BindMode::Tx => "TX",
                 BindMode::Rx => "RX",
-            });
-        });
+            },
+        );
     }
 
     fn bind(&mut self) {
@@ -625,292 +583,529 @@ impl SmppUi {
     pub fn show(&mut self, ui: &mut egui::Ui) {
         self.poll();
 
-        // 双栏：左 = 会话配置（低频，固定宽），右 = 主工作区（高频，占满剩余）
-        ui.horizontal(|ui| {
-            // ---- 左栏：会话配置 ----
-            // 注意：Frame 内容会继承父级 horizontal 布局，需显式切换为 top_down
-            egui::Frame::default()
-                .fill(egui::Color32::WHITE)
-                .corner_radius(egui::CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(12))
-                .show(ui, |ui| {
-                    ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                        ui.set_min_width(276.0);
-                        ui.label(egui::RichText::new("连接").strong().size(14.0).color(TEXT_DARK));
-                        ui.add_space(2.0);
-                        vfield(ui, 250.0, "Host", "", false, &mut self.host, &mut self.dirty);
-                        vfield(ui, 250.0, "Port", "", false, &mut self.port, &mut self.dirty);
-                        vfield(ui, 250.0, "System ID", "", false, &mut self.system_id, &mut self.dirty);
-                        vfield(ui, 250.0, "Password", "仅存内存，不落盘", true, &mut self.password, &mut self.dirty);
-                        vfield(ui, 250.0, "System Type", "", false, &mut self.system_type, &mut self.dirty);
-                        ui.vertical(|ui| {
-                            ui.label(egui::RichText::new("Version").strong().size(11.0).color(TEXT_DARK));
-                            egui::ComboBox::from_id_salt("smpp_version")
-                                .selected_text(match self.version {
-                                    SmppVersion::V34 => "v3.4 (0x34)",
-                                    SmppVersion::V5 => "v5 (0x50)",
-                                })
-                                .show_ui(ui, |ui| {
-                                    if ui.selectable_value(&mut self.version, SmppVersion::V34, "v3.4 (0x34)").clicked()
-                                        || ui.selectable_value(&mut self.version, SmppVersion::V5, "v5 (0x50)").clicked()
-                                    {
-                                        self.dirty = true;
-                                    }
-                                });
+        let avail_w = ui.available_width();
+        // 响应式：窄窗口收窄左栏，保底主工作区可用宽度
+        let left_w = if avail_w < 900.0 { 272.0 } else { 300.0 };
+        let right_w = (avail_w - left_w - theme::GAP).max(320.0);
+
+        // 双栏：左 = 会话配置（低频），右 = 主工作区（高频，占满剩余）
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            self.connection_card(ui, left_w);
+            ui.add_space(theme::GAP);
+            ui.vertical(|ui| {
+                ui.set_width(right_w);
+                self.commands_card(ui);
+                ui.add_space(theme::GAP);
+                self.log_card(ui);
+            });
+        });
+    }
+
+    /// 左栏：连接配置 + 绑定操作
+    fn connection_card(&mut self, ui: &mut egui::Ui, width: f32) {
+        let total_h = ui.available_height();
+        let inner_w = width - 2.0 * theme::CARD_PAD as f32 - 2.0;
+        let inner_h = (total_h - 2.0 * theme::CARD_PAD as f32 - 2.0).max(0.0);
+
+        theme::card().show(ui, |ui| {
+            ui.set_width(inner_w);
+            ui.set_height(inner_h);
+            // Frame 内容继承父级 horizontal 布局，这里显式切回纵向
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .max_height(inner_h)
+                    .show(ui, |ui| {
+                        let fw = ui.available_width();
+
+                        theme::title(ui, "连接配置");
+                        ui.add_space(12.0);
+
+                        if theme::field(ui, "Host", &mut self.host, "smsc.example.com", false, fw)
+                            .lost_focus()
+                        {
+                            self.dirty = true;
+                        }
+                        ui.add_space(4.0);
+
+                        let col = (fw - 10.0) / 2.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            if theme::field(ui, "Port", &mut self.port, "2775", false, col)
+                                .lost_focus()
+                            {
+                                self.dirty = true;
+                            }
+                            ui.vertical(|ui| {
+                                theme::label(ui, "版本");
+                                ui.add_space(4.0);
+                                egui::ComboBox::from_id_salt("smpp_version")
+                                    .width(col)
+                                    .selected_text(match self.version {
+                                        SmppVersion::V34 => "v3.4 (0x34)",
+                                        SmppVersion::V5 => "v5 (0x50)",
+                                    })
+                                    .show_ui(ui, |ui| {
+                                        if ui
+                                            .selectable_value(
+                                                &mut self.version,
+                                                SmppVersion::V34,
+                                                "v3.4 (0x34)",
+                                            )
+                                            .clicked()
+                                            || ui
+                                                .selectable_value(
+                                                    &mut self.version,
+                                                    SmppVersion::V5,
+                                                    "v5 (0x50)",
+                                                )
+                                                .clicked()
+                                        {
+                                            self.dirty = true;
+                                        }
+                                    });
+                            });
                         });
                         ui.add_space(4.0);
+
+                        if theme::field(ui, "System ID", &mut self.system_id, "system_id", false, fw)
+                            .lost_focus()
+                        {
+                            self.dirty = true;
+                        }
+                        ui.add_space(4.0);
+
+                        if theme::field(ui, "Password", &mut self.password, "仅存内存", true, fw)
+                            .lost_focus()
+                        {
+                            self.dirty = true;
+                        }
+                        ui.add_space(4.0);
+
+                        if theme::field(
+                            ui,
+                            "System Type",
+                            &mut self.system_type,
+                            "可选",
+                            false,
+                            fw,
+                        )
+                        .lost_focus()
+                        {
+                            self.dirty = true;
+                        }
+                        ui.add_space(4.0);
+
                         ui.horizontal(|ui| {
-                            if ui.checkbox(&mut self.use_tls, "TLS").changed() {
+                            ui.spacing_mut().item_spacing.x = 14.0;
+                            if ui
+                                .checkbox(
+                                    &mut self.use_tls,
+                                    egui::RichText::new("TLS 加密")
+                                        .size(12.0)
+                                        .color(theme::TEXT_SECONDARY),
+                                )
+                                .changed()
+                            {
                                 self.dirty = true;
                             }
-                            if self.use_tls && ui.checkbox(&mut self.accept_invalid_certs, "忽略证书").changed() {
+                            if self.use_tls
+                                && ui
+                                    .checkbox(
+                                        &mut self.accept_invalid_certs,
+                                        egui::RichText::new("忽略证书")
+                                            .size(12.0)
+                                            .color(theme::TEXT_SECONDARY),
+                                    )
+                                    .changed()
+                            {
                                 self.dirty = true;
                             }
                         });
-                        ui.add_space(6.0);
+
+                        theme::divider(ui, 8.0);
+
+                        let modes = [BindMode::Trx, BindMode::Tx, BindMode::Rx];
+                        let names = ["TRX", "TX", "RX"];
+                        let selected = modes.iter().position(|m| *m == self.bind_mode).unwrap_or(0);
                         ui.horizontal(|ui| {
-                            if ui.button("+ TRX").clicked() {
-                                self.bind_mode = BindMode::Trx;
-                                self.bind();
-                            }
-                            if ui.button("+ TX").clicked() {
-                                self.bind_mode = BindMode::Tx;
-                                self.bind();
-                            }
-                            if ui.button("+ RX").clicked() {
-                                self.bind_mode = BindMode::Rx;
-                                self.bind();
+                            ui.spacing_mut().item_spacing.x = 10.0;
+                            theme::label(ui, "绑定模式");
+                            if let Some(i) = theme::tabs(ui, &names, selected) {
+                                self.bind_mode = modes[i];
+                                self.dirty = true;
                             }
                         });
-                        ui.add_space(2.0);
-                        if ui
-                            .add_enabled(
-                                self.bound,
-                                egui::Button::new("Unbind").min_size(egui::vec2(250.0, 28.0)),
+                        ui.add_space(8.0);
+
+                        let bind_label = if self.connecting {
+                            "连接中…"
+                        } else {
+                            "绑定会话"
+                        };
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let unbind_w = 78.0;
+                            if theme::button(
+                                ui,
+                                bind_label,
+                                BtnKind::Primary,
+                                fw - unbind_w - 8.0,
+                                !self.bound && !self.connecting,
                             )
                             .clicked()
-                            && let Some(h) = &self.handle
-                        {
-                            h.unbind();
-                        }
+                            {
+                                self.bind();
+                            }
+                            if theme::button(ui, "断开", BtnKind::Secondary, unbind_w, self.bound)
+                                .clicked()
+                                && let Some(h) = &self.handle
+                            {
+                                h.unbind();
+                            }
+                        });
+
+                        ui.add_space(10.0);
+                        theme::caption(ui, "配置变更自动保存 · 密码仅存内存");
                     });
-                });
-
-            // ---- 右栏：主工作区 ----
-            ui.vertical(|ui| {
-                // 限制内容宽度，避免右缘被窗口裁切
-                ui.set_max_width((ui.available_width() - 8.0).max(300.0));
-
-        section(ui, "Commands", |ui| {
-            // 命令页签（链接样式，选中高亮）
-            ui.horizontal(|ui| {
-                for c in CmdSel::all() {
-                    let selected = self.cmd_sel == c;
-                    let mut text =
-                        egui::RichText::new(c.label()).color(if selected { ACCENT } else { COLOR_LINK });
-                    if selected {
-                        text = text.strong().underline();
-                    }
-                    if ui.add(egui::Label::new(text).sense(egui::Sense::click())).clicked() {
-                        self.cmd_sel = c;
-                    }
-                    ui.add_space(6.0);
-                }
             });
-            ui.add_space(4.0);
+        });
+    }
+
+    /// 右栏上部：命令页签 + 参数表单 + 内容编辑 + 发送
+    fn commands_card(&mut self, ui: &mut egui::Ui) {
+        // 窗口较矮时压缩输入框行数，保证日志区仍有可用高度
+        let compact = ui.available_height() < 560.0;
+
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.spacing_mut().item_spacing.y = 6.0;
+
+            ui.horizontal(|ui| {
+                theme::title(ui, "命令");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.cmd_sel == CmdSel::SubmitSm {
+                        match codec::build_message_parts(&self.message, self.encoding, self.udh_ref)
+                        {
+                            Ok(parts) if !parts.is_empty() => {
+                                let bits: usize =
+                                    parts.iter().map(|p| p.payload.len() * 8).sum();
+                                let charset = match parts[0].data_coding {
+                                    0 => "GSM7",
+                                    8 => "UCS2",
+                                    _ => "ASCII",
+                                };
+                                theme::stat(ui, charset, "字符集");
+                                theme::stat(
+                                    ui,
+                                    &format!("{} 字符", self.message.chars().count()),
+                                    &format!("{bits} bit"),
+                                );
+                                theme::stat(ui, &format!("{} 段", parts.len()), "分段");
+                            }
+                            Ok(_) => {
+                                theme::caption(ui, "输入内容后显示分段统计");
+                            }
+                            Err(e) => {
+                                ui.label(
+                                    egui::RichText::new(e)
+                                        .size(11.0)
+                                        .color(theme::DANGER_TEXT),
+                                );
+                            }
+                        }
+                    } else {
+                        theme::caption(ui, self.cmd_sel.hint());
+                    }
+                });
+            });
+            ui.add_space(8.0);
+
+            let all = CmdSel::all();
+            let labels: Vec<&str> = all.iter().map(|c| c.label()).collect();
+            let selected = all.iter().position(|c| *c == self.cmd_sel).unwrap_or(0);
+            if let Some(i) = theme::tabs(ui, &labels, selected) {
+                self.cmd_sel = all[i];
+            }
+            ui.add_space(10.0);
 
             let sel = self.cmd_sel;
-            // 源地址行（所有命令共用）
-            ui.horizontal(|ui| {
-                ui.label(egui::RichText::new("源地址").strong().size(12.0).color(TEXT_DARK));
-                let e = ui.add(egui::TextEdit::singleline(&mut self.src).desired_width(160.0));
-                combo(ui, "src_ton", "TON", &mut self.src_ton, TONS);
-                combo(ui, "src_npi", "NPI", &mut self.src_npi, NPIS);
-                if e.lost_focus() {
-                    self.dirty = true;
-                }
-            });
-            // 目标地址行（SubmitSM/DataSM）
-            if matches!(sel, CmdSel::SubmitSm | CmdSel::DataSm) {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("目标地址").strong().size(12.0).color(TEXT_DARK));
-                    let e = ui.add(egui::TextEdit::singleline(&mut self.dst).desired_width(160.0));
-                    combo(ui, "dst_ton", "TON", &mut self.dst_ton, TONS);
-                    combo(ui, "dst_npi", "NPI", &mut self.dst_npi, NPIS);
-                    if e.lost_focus() {
-                        self.dirty = true;
+
+            egui::Grid::new("cmd_form")
+                .num_columns(2)
+                .spacing([12.0, 8.0])
+                .min_col_width(56.0)
+                .show(ui, |ui| {
+                    // 源地址（所有命令共用）
+                    theme::form_label(ui, "源地址");
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        let e = ui.add(
+                            text_edit(&mut self.src)
+                                .desired_width(170.0)
+                                .hint_text("Source"),
+                        );
+                        combo(ui, "src_ton", "TON", &mut self.src_ton, TONS);
+                        combo(ui, "src_npi", "NPI", &mut self.src_npi, NPIS);
+                        if e.lost_focus() {
+                            self.dirty = true;
+                        }
+                    });
+                    ui.end_row();
+
+                    // 目标地址（SubmitSM/DataSM）
+                    if matches!(sel, CmdSel::SubmitSm | CmdSel::DataSm) {
+                        theme::form_label(ui, "目标地址");
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let e = ui.add(
+                                text_edit(&mut self.dst)
+                                    .desired_width(170.0)
+                                    .hint_text("多个地址用逗号分隔"),
+                            );
+                            combo(ui, "dst_ton", "TON", &mut self.dst_ton, TONS);
+                            combo(ui, "dst_npi", "NPI", &mut self.dst_npi, NPIS);
+                            if e.lost_focus() {
+                                self.dirty = true;
+                            }
+                        });
+                        ui.end_row();
+                    }
+
+                    // Message ID（Query/Cancel/Replace）
+                    if matches!(sel, CmdSel::QuerySm | CmdSel::CancelSm | CmdSel::ReplaceSm) {
+                        theme::form_label(ui, "Message ID");
+                        let e = ui.add(
+                            text_edit(&mut self.msg_id)
+                                .desired_width(220.0)
+                                .hint_text("待查询/操作的消息 ID"),
+                        );
+                        if e.lost_focus() {
+                            self.dirty = true;
+                        }
+                        ui.end_row();
+                    }
+
+                    // 编码 + 回执
+                    if matches!(
+                        sel,
+                        CmdSel::SubmitSm | CmdSel::DataSm | CmdSel::ReplaceSm | CmdSel::BroadcastSm
+                    ) {
+                        theme::form_label(ui, "编码");
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            egui::ComboBox::from_id_salt("encoding")
+                                .width(150.0)
+                                .selected_text(match self.encoding {
+                                    EncodingMode::Auto => "自动 (GSM-7/UCS-2)",
+                                    EncodingMode::Ascii => "ASCII",
+                                    EncodingMode::Gsm7 => "GSM-7",
+                                    EncodingMode::Ucs2 => "UCS-2",
+                                })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.encoding,
+                                        EncodingMode::Auto,
+                                        "自动 (GSM-7/UCS-2)",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.encoding,
+                                        EncodingMode::Ascii,
+                                        "ASCII",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.encoding,
+                                        EncodingMode::Gsm7,
+                                        "GSM-7",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.encoding,
+                                        EncodingMode::Ucs2,
+                                        "UCS-2",
+                                    );
+                                });
+                            theme::caption(ui, "回执");
+                            egui::ComboBox::from_id_salt("dlr")
+                                .width(96.0)
+                                .selected_text(if self.req_dlr { "MC 回执" } else { "无" })
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(&mut self.req_dlr, true, "MC 回执");
+                                    ui.selectable_value(&mut self.req_dlr, false, "无");
+                                });
+                        });
+                        ui.end_row();
                     }
                 });
-            }
-            // Message ID 行（Query/Cancel/Replace）
-            if matches!(sel, CmdSel::QuerySm | CmdSel::CancelSm | CmdSel::ReplaceSm) {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Message ID").strong().size(12.0).color(TEXT_DARK));
-                    ui.add(egui::TextEdit::singleline(&mut self.msg_id).desired_width(200.0));
-                });
-            }
-            // 内容相关行（编码/回执/内容+示例）
+
+            // 内容编辑 + 示例
             if matches!(
                 sel,
                 CmdSel::SubmitSm | CmdSel::DataSm | CmdSel::ReplaceSm | CmdSel::BroadcastSm
             ) {
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("编码").strong().size(12.0).color(TEXT_DARK));
-                    egui::ComboBox::from_id_salt("encoding")
-                        .selected_text(match self.encoding {
-                            EncodingMode::Auto => "自动 (GSM-7/UCS-2)",
-                            EncodingMode::Ascii => "ASCII",
-                            EncodingMode::Gsm7 => "GSM-7",
-                            EncodingMode::Ucs2 => "UCS-2",
-                        })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.encoding, EncodingMode::Auto, "自动 (GSM-7/UCS-2)");
-                            ui.selectable_value(&mut self.encoding, EncodingMode::Ascii, "ASCII");
-                            ui.selectable_value(&mut self.encoding, EncodingMode::Gsm7, "GSM-7");
-                            ui.selectable_value(&mut self.encoding, EncodingMode::Ucs2, "UCS-2");
-                        });
-                    ui.label("回执:");
-                    egui::ComboBox::from_id_salt("dlr")
-                        .selected_text(if self.req_dlr { "MC 回执" } else { "无" })
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(&mut self.req_dlr, true, "MC 回执");
-                            ui.selectable_value(&mut self.req_dlr, false, "无");
-                        });
-                });
-                // Message 输入 + 示例内容按钮列
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::multiline(&mut self.message)
-                            .hint_text("短信内容...")
-                            .desired_rows(6)
-                            .desired_width(ui.available_width() - 230.0),
-                    );
-                    ui.vertical(|ui| {
-                        ui.label(egui::RichText::new("示例内容").strong().size(12.0).color(TEXT_DARK));
-                        ui.horizontal(|ui| {
-                            if ui.add_sized([112.0, 22.0], egui::Button::new("GSM, 1 段")).clicked() {
-                                self.message = "Hello, world! This is a GSM-7 single part SMS.".into();
-                            }
-                            if ui.add_sized([112.0, 22.0], egui::Button::new("UCS2, 1 段")).clicked() {
-                                self.message = "你好，世界！这是一条 UCS-2 单段测试短信。".into();
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            if ui.add_sized([112.0, 22.0], egui::Button::new("GSM, 3 段")).clicked() {
-                                self.message = format!("{}END", "abc123 ".repeat(50));
-                            }
-                            if ui.add_sized([112.0, 22.0], egui::Button::new("UCS2, 3 段")).clicked() {
-                                self.message = "中文测试短信，".repeat(28);
-                            }
-                        });
-                        if ui.add_sized([228.0, 20.0], egui::Button::new("清空")).clicked() {
-                            self.message.clear();
-                        }
-                    });
+                ui.add_space(4.0);
+                theme::label(ui, "短信内容");
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.message)
+                        .hint_text("输入短信内容…")
+                        .desired_rows(if compact { 2 } else { 3 })
+                        .desired_width(f32::INFINITY)
+                        .margin(egui::Margin::symmetric(10, 8)),
+                );
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(6.0, 6.0);
+                    theme::caption(ui, "示例");
+                    if theme::button(ui, "GSM · 1 段", BtnKind::Ghost, 0.0, true).clicked() {
+                        self.message = "Hello, world! This is a GSM-7 single part SMS.".into();
+                    }
+                    if theme::button(ui, "UCS-2 · 1 段", BtnKind::Ghost, 0.0, true).clicked() {
+                        self.message = "你好，世界！这是一条 UCS-2 单段测试短信。".into();
+                    }
+                    if theme::button(ui, "GSM · 3 段", BtnKind::Ghost, 0.0, true).clicked() {
+                        self.message = format!("{}END", "abc123 ".repeat(50));
+                    }
+                    if theme::button(ui, "UCS-2 · 3 段", BtnKind::Ghost, 0.0, true).clicked() {
+                        self.message = "中文测试短信，".repeat(28);
+                    }
+                    if theme::button(ui, "清空", BtnKind::Ghost, 0.0, !self.message.is_empty())
+                        .clicked()
+                    {
+                        self.message.clear();
+                    }
                 });
             }
 
             // BroadcastSM 仅 v5 提示
             if sel == CmdSel::BroadcastSm && self.version != SmppVersion::V5 {
-                ui.label(egui::RichText::new(
-                    "BroadcastSM 仅 SMPP v5 支持，请先切换版本并以 v5 重新绑定",
-                )
-                .color(COLOR_WARN));
+                ui.add_space(4.0);
+                egui::Frame::new()
+                    .fill(theme::WARN_SOFT)
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .inner_margin(egui::Margin::symmetric(10, 6))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(
+                                "BroadcastSM 仅 SMPP v5 支持，请先切换版本并以 v5 重新绑定",
+                            )
+                            .size(11.5)
+                            .color(theme::WARN_TEXT),
+                        );
+                    });
             }
 
-            // 底部：SubmitSM 实时统计 + 大按钮；其余命令右对齐执行按钮
+            // 底部：实时统计 + 主操作按钮
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if sel == CmdSel::SubmitSm {
-                    match codec::build_message_parts(&self.message, self.encoding, self.udh_ref) {
-                        Ok(parts) if !parts.is_empty() => {
-                            let bits: usize = parts.iter().map(|p| p.payload.len() * 8).sum();
-                            let charset = match parts[0].data_coding {
-                                0 => "GSM7",
-                                8 => "UCS2",
-                                _ => "ASCII",
-                            };
-                            stat(ui, &format!("{} SMS", parts.len()), "每条短信分段数");
-                            stat(
-                                ui,
-                                &format!("{} 字符 ({} bits)", self.message.chars().count(), bits),
-                                "消息大小",
-                            );
-                            stat(ui, charset, "建议字符集");
-                        }
-                        Ok(_) => {}
-                        Err(e) => {
-                            ui.label(egui::RichText::new(e).color(COLOR_ERROR));
-                        }
-                    }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let btn = egui::Button::new(
-                            egui::RichText::new("Submit").strong().size(14.0).color(egui::Color32::WHITE),
-                        )
-                        .fill(ACCENT)
-                        .min_size(egui::vec2(170.0, 34.0));
-                        if ui.add_enabled(self.bound, btn).clicked() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let label = if sel == CmdSel::SubmitSm {
+                        "发送短信"
+                    } else {
+                        "执行命令"
+                    };
+                    let action = theme::button(ui, label, BtnKind::Primary, 120.0, self.bound);
+                    if action.clicked() {
+                        if sel == CmdSel::SubmitSm {
                             self.submit();
-                        }
-                    });
-                } else {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let btn = egui::Button::new(egui::RichText::new("执行").strong()).fill(ACCENT);
-                        if ui.add_enabled(self.bound, btn).clicked() {
+                        } else {
                             self.send_other();
                         }
-                    });
-                }
-            });
-        });
-
-        section(ui, "Log", |ui| {
-            // 过滤 + 清空
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.log_filter)
-                        .desired_width(220.0)
-                        .hint_text("过滤关键字..."),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("清空日志").clicked() {
-                        self.log.clear();
+                    }
+                    if !self.bound {
+                        action.on_hover_text("请先绑定会话");
                     }
                 });
             });
-            // 控制台：深色底 + 彩色等宽文字，占满剩余高度
-            egui::Frame::default()
-                .fill(LOG_BG)
-                .corner_radius(egui::CornerRadius::same(8))
-                .inner_margin(egui::Margin::same(10))
+        });
+    }
+
+    /// 右栏下部：日志控制台
+    fn log_card(&mut self, ui: &mut egui::Ui) {
+        let total_h = ui.available_height();
+        // 高度自适应：精确吃掉剩余空间，避免窗口缩小时卡片被裁切
+        let inner_h = (total_h - 2.0 * theme::CARD_PAD as f32 - 2.0).max(60.0);
+
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.set_height(inner_h);
+            ui.spacing_mut().item_spacing.y = 6.0;
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 8.0;
+                theme::title(ui, "日志");
+                theme::chip(ui, &format!("{} 条", self.log.len()));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if theme::button(ui, "清空", BtnKind::Ghost, 0.0, !self.log.is_empty()).clicked()
+                    {
+                        self.log.clear();
+                    }
+                    ui.add(
+                        text_edit(&mut self.log_filter)
+                            .desired_width(180.0)
+                            .hint_text("过滤关键字"),
+                    );
+                });
+            });
+            ui.add_space(8.0);
+
+            let console_h = (ui.available_height() - 6.0).max(40.0);
+            egui::Frame::new()
+                .fill(theme::LOG_BG)
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::same(12))
                 .show(ui, |ui| {
+                    ui.set_min_size(egui::vec2(
+                        ui.available_width(),
+                        (console_h - 24.0).max(16.0),
+                    ));
                     egui::ScrollArea::vertical()
                         .stick_to_bottom(true)
                         .auto_shrink([false, false])
-                        // 纵向布局中 available_height 是扣除上方内容后的剩余高度，
-                        // 限制在 140-260 之间：剩余够就占满，不够时保底
-                        .max_height(ui.available_height().clamp(140.0, 260.0))
+                        .max_height((console_h - 24.0).max(16.0))
                         .show(ui, |ui| {
                             let filter = self.log_filter.trim().to_lowercase();
+                            let mut shown = 0usize;
                             for entry in &self.log {
-                                if !filter.is_empty() && !entry.text.to_lowercase().contains(&filter) {
+                                if !filter.is_empty()
+                                    && !entry.text.to_lowercase().contains(&filter)
+                                {
                                     continue;
                                 }
+                                shown += 1;
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.monospace(
-                                        egui::RichText::new(&entry.text).color(entry.color).size(12.0),
+                                    ui.spacing_mut().item_spacing.x = 8.0;
+                                    ui.label(
+                                        egui::RichText::new(&entry.text)
+                                            .monospace()
+                                            .size(12.0)
+                                            .line_height(Some(18.0))
+                                            .color(entry.color),
                                     );
                                     if let Some(id) = &entry.copy
-                                        && ui.small_button("复制").clicked()
+                                        && theme::mini_button(ui, "复制").clicked()
                                     {
                                         ui.ctx().copy_text(id.clone());
                                     }
                                 });
                             }
+                            if shown == 0 {
+                                ui.add_space(10.0);
+                                ui.vertical_centered(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(if self.log.is_empty() {
+                                            "暂无日志，绑定会话后开始记录"
+                                        } else {
+                                            "没有匹配的日志"
+                                        })
+                                        .size(11.0)
+                                        .color(theme::LOG_MUTED),
+                                    );
+                                });
+                            }
                         });
                 });
         });
-            }); // 右栏
-        }); // 双栏
     }
 
     /// 标记配置有改动待保存（由 app 层读取并落盘）

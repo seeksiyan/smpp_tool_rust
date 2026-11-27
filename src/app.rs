@@ -7,6 +7,7 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 
 use crate::smpp_ui::{SmppPersist, SmppUi};
+use crate::theme::{self, BtnKind};
 use crate::updater::{self, CheckResult};
 
 /// 检查状态（纯 UI 层状态）
@@ -54,62 +55,6 @@ fn default_check_url() -> String {
     "http://127.0.0.1:8080/update.example.json".to_string()
 }
 
-/// 加载系统中文字体，避免 egui 默认字体中文显示为方块。
-fn install_cjk_font(ctx: &egui::Context) {
-    const CANDIDATES: &[&str] = &["msyh.ttc", "simhei.ttf", "simsun.ttc"];
-    for name in CANDIDATES {
-        let path = PathBuf::from("C:\\Windows\\Fonts").join(name);
-        if let Ok(bytes) = std::fs::read(&path) {
-            let mut fonts = egui::FontDefinitions::default();
-            fonts
-                .font_data
-                .insert("cjk".to_owned(), egui::FontData::from_owned(bytes).into());
-            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-                fonts.families.entry(family).or_default().push("cjk".into());
-            }
-            ctx.set_fonts(fonts);
-            return;
-        }
-    }
-}
-
-/// 定制浅色主题（对齐参考图）：白底、蓝色强调、浅灰说明与分隔、统一圆角。
-fn install_theme(ctx: &egui::Context) {
-    let accent = egui::Color32::from_rgb(0x25, 0x63, 0xEB);
-    ctx.set_theme(egui::Theme::Light);
-    ctx.all_styles_mut(|style| {
-        let v = &mut style.visuals;
-        v.panel_fill = egui::Color32::from_rgb(0xF7, 0xF8, 0xFA); // 窗口底（极浅灰，衬托白色栏）
-        v.window_fill = egui::Color32::WHITE; // 弹出层背景
-        v.extreme_bg_color = egui::Color32::WHITE; // 输入框白底
-        v.faint_bg_color = egui::Color32::from_rgb(0xF3, 0xF4, 0xF6); // 弱底色（分隔/条纹）
-        v.widgets.noninteractive.bg_fill = egui::Color32::WHITE;
-        v.widgets.noninteractive.fg_stroke.color = egui::Color32::from_rgb(0x1F, 0x29, 0x37);
-        v.widgets.inactive.bg_fill = egui::Color32::from_rgb(0xF3, 0xF4, 0xF6);
-        v.widgets.inactive.bg_stroke.color = egui::Color32::from_rgb(0xD1, 0xD5, 0xDB); // 输入框描边
-        v.widgets.inactive.fg_stroke.color = egui::Color32::from_rgb(0x37, 0x41, 0x51);
-        v.widgets.hovered.bg_fill = egui::Color32::from_rgb(0xE8, 0xEC, 0xF3);
-        v.widgets.hovered.bg_stroke.color = egui::Color32::from_rgb(0x93, 0xB4, 0xF8); // 悬停描边泛蓝
-        v.widgets.active.bg_fill = egui::Color32::from_rgb(0xDB, 0xE2, 0xEE);
-        v.widgets.active.bg_stroke.color = accent; // 聚焦描边为强调色
-        v.widgets.hovered.fg_stroke.color = accent;
-        v.widgets.active.fg_stroke.color = accent;
-        v.selection.bg_fill = egui::Color32::from_rgb(0xD6, 0xE4, 0xFF);
-        v.selection.stroke.color = accent;
-        // 全部控件统一 6px 圆角
-        for w in [
-            &mut v.widgets.noninteractive,
-            &mut v.widgets.inactive,
-            &mut v.widgets.hovered,
-            &mut v.widgets.active,
-        ] {
-            w.corner_radius = egui::CornerRadius::same(6);
-        }
-        style.spacing.item_spacing = egui::vec2(10.0, 8.0);
-        style.spacing.button_padding = egui::vec2(14.0, 5.0);
-    });
-}
-
 pub struct App {
     /// 检查更新弹窗是否打开
     show_upgrade: bool,
@@ -123,8 +68,7 @@ pub struct App {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        install_cjk_font(&cc.egui_ctx);
-        install_theme(&cc.egui_ctx);
+        theme::install(&cc.egui_ctx);
         let config_path = config_file();
         let (check_url, last_result, smpp_persist) = Config::load(&config_path)
             .map(|c| (c.check_url, c.last_result, c.smpp))
@@ -201,108 +145,212 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // eframe 提供的 Ui 自身无背景色，用 central_panel 填充 panel_fill 底色
-        egui::Frame::central_panel(ui.style()).show(ui, |ui| {
-            self.poll_result();
-            if self.smpp.take_dirty() {
-                self.save_config();
-            }
+        egui::Frame::central_panel(ui.style())
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                self.poll_result();
+                if self.smpp.take_dirty() {
+                    self.save_config();
+                }
 
-            // 顶部菜单栏：Help -> 检查更新；右侧常驻连接状态
-            egui::MenuBar::new().ui(ui, |ui| {
-                ui.menu_button("Help", |ui| {
-                    if ui.button("检查更新").clicked() {
-                        self.show_upgrade = true;
+                self.top_bar(ui);
+                ui.add_space(theme::GAP);
+
+                self.smpp.show(ui);
+
+                // 检查更新弹窗：居中模态 + 暗色遮罩
+                if self.show_upgrade {
+                    let modal = egui::Modal::new(egui::Id::unique("upgrade_modal"))
+                        .backdrop_color(egui::Color32::from_black_alpha(90))
+                        .frame(
+                            egui::Frame::new()
+                                .fill(theme::SURFACE)
+                                .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                                .corner_radius(egui::CornerRadius::same(14))
+                                .inner_margin(egui::Margin::same(20))
+                                .shadow(egui::epaint::Shadow {
+                                    offset: [0, 12],
+                                    blur: 36,
+                                    spread: 0,
+                                    color: egui::Color32::from_black_alpha(48),
+                                }),
+                        )
+                        .show(ui.ctx(), |ui| {
+                            self.show_upgrade_ui(ui);
+                        });
+                    if modal.should_close() {
+                        self.show_upgrade = false;
                     }
-                });
-                self.smpp.header_status(ui);
+                }
             });
-            ui.separator();
+    }
+}
 
-            self.smpp.show(ui);
+impl App {
+    /// 顶部栏：品牌 + 帮助菜单 + 右侧常驻连接状态
+    fn top_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Frame::new()
+            .fill(theme::SURFACE)
+            .stroke(egui::Stroke::new(1.0, theme::BORDER))
+            .corner_radius(egui::CornerRadius::same(theme::RADIUS_CARD))
+            .inner_margin(egui::Margin::symmetric(16, 9))
+            .shadow(egui::epaint::Shadow {
+                offset: [0, 1],
+                blur: 3,
+                spread: 0,
+                color: egui::Color32::from_black_alpha(8),
+            })
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    ui.label(
+                        egui::RichText::new("SMPP")
+                            .font(egui::FontId::new(15.0, theme::semibold()))
+                            .color(theme::ACCENT),
+                    );
+                    ui.label(
+                        egui::RichText::new("Tool")
+                            .font(egui::FontId::new(15.0, theme::semibold()))
+                            .color(theme::TEXT),
+                    );
+                    theme::chip(ui, &format!("v{}", updater::CURRENT_VERSION));
+                    ui.add_space(4.0);
+                    ui.menu_button("帮助", |ui| {
+                        if ui.button("检查更新").clicked() {
+                            self.show_upgrade = true;
+                        }
+                    });
 
-            // 检查更新弹窗（open 标志先中转，避免与闭包借用自己的冲突）
-            let mut open = self.show_upgrade;
-            egui::Window::new("检查更新")
-                .open(&mut open)
-                .collapsible(false)
-                .show(ui.ctx(), |ui| {
-                    self.show_upgrade_ui(ui);
+                    ui.with_layout(
+                        egui::Layout::right_to_left(egui::Align::Center),
+                        |ui| {
+                            self.smpp.header_status(ui);
+                        },
+                    );
                 });
-            self.show_upgrade = open;
-        });
+            });
     }
 }
 
 impl App {
     fn show_upgrade_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        ui.set_width(440.0);
 
-        ui.vertical_centered(|ui| {
-            ui.heading(format!("SMPP Tool v{}", updater::CURRENT_VERSION));
-        });
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(8.0);
-
-        ui.label("升级源地址 (返回 {version, url, notes} 的 JSON):");
         ui.horizontal(|ui| {
-            let edit = ui.add(
-                egui::TextEdit::singleline(&mut self.check_url)
-                    .hint_text("https://example.com/update.json"),
-            );
-            if edit.lost_focus() {
-                self.save_config();
-            }
-            if ui
-                .add_enabled(
-                    self.status != Status::Checking,
-                    egui::Button::new("检查更新"),
-                )
-                .clicked()
-            {
-                self.start_check();
-                ctx.request_repaint();
-            }
-        });
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(8.0);
-
-        match &self.status {
-            Status::Idle => {
-                ui.weak("尚未检查更新");
-            }
-            Status::Checking => {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("正在检查更新...");
-                });
-            }
-            Status::Error(e) => {
-                ui.colored_label(
-                    egui::Color32::from_rgb(0xE5, 0x53, 0x53),
-                    format!("检查失败: {e}"),
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new("检查更新")
+                        .font(egui::FontId::new(17.0, theme::semibold()))
+                        .color(theme::TEXT)
+                        .line_height(Some(23.0)),
                 );
-            }
-            Status::Done(r) => {
-                if r.update_available {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(0xE5, 0xA5, 0x00),
-                        format!("发现新版本: v{}（当前 v{}）", r.latest, r.current),
-                    );
-                    if !r.url.is_empty() {
-                        ui.hyperlink_to("前往下载", &r.url);
+                theme::caption(ui, &format!("当前版本 v{}", updater::CURRENT_VERSION));
+            });
+            ui.with_layout(
+                egui::Layout::right_to_left(egui::Align::Min),
+                |ui| {
+                    if theme::button(ui, "关闭", BtnKind::Ghost, 0.0, true).clicked() {
+                        self.show_upgrade = false;
                     }
-                    if !r.notes.is_empty() {
-                        ui.label(format!("更新说明: {}", r.notes));
-                    }
-                } else {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(0x4C, 0xAF, 0x50),
-                        format!("已是最新版本 (v{})", r.latest),
-                    );
-                }
-            }
+                },
+            );
+        });
+        theme::divider(ui, 10.0);
+
+        theme::label(ui, "升级源地址");
+        ui.add_space(4.0);
+        let edit = ui.add(
+            egui::TextEdit::singleline(&mut self.check_url)
+                .hint_text("https://example.com/update.json")
+                .desired_width(f32::INFINITY)
+                .margin(egui::Margin::symmetric(10, 6)),
+        );
+        if edit.lost_focus() {
+            self.save_config();
         }
+        ui.add_space(2.0);
+        theme::caption(ui, "需返回 {version, url, notes} 结构的 JSON");
+        ui.add_space(10.0);
+
+        let checking = self.status == Status::Checking;
+        let clicked = theme::button(ui, "检查更新", BtnKind::Primary, 108.0, !checking).clicked();
+        if clicked {
+            self.start_check();
+            ctx.request_repaint();
+        }
+        ui.add_space(12.0);
+
+        // 结果卡片：按状态区分底色与文案颜色
+        let (bg, fg) = match &self.status {
+            Status::Done(r) if r.update_available => (theme::WARN_SOFT, theme::WARN_TEXT),
+            Status::Done(_) => (theme::OK_SOFT, theme::OK_TEXT),
+            Status::Error(_) => (theme::DANGER_SOFT, theme::DANGER_TEXT),
+            _ => (theme::SURFACE_SOFT, theme::TEXT_SECONDARY),
+        };
+        egui::Frame::new()
+            .fill(bg)
+            .stroke(egui::Stroke::new(1.0, theme::BORDER))
+            .corner_radius(egui::CornerRadius::same(8))
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                match &self.status {
+                    Status::Idle => {
+                        ui.label(
+                            egui::RichText::new("尚未检查更新")
+                                .size(12.0)
+                                .color(theme::MUTED),
+                        );
+                    }
+                    Status::Checking => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                egui::RichText::new("正在检查更新…")
+                                    .size(12.0)
+                                    .color(theme::TEXT_SECONDARY),
+                            );
+                        });
+                    }
+                    Status::Error(e) => {
+                        ui.label(
+                            egui::RichText::new(format!("检查失败：{e}"))
+                                .size(12.0)
+                                .color(fg),
+                        );
+                    }
+                    Status::Done(r) => {
+                        if r.update_available {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "发现新版本 v{}（当前 v{}）",
+                                    r.latest, r.current
+                                ))
+                                .font(egui::FontId::new(12.5, theme::semibold()))
+                                .color(fg),
+                            );
+                            ui.add_space(4.0);
+                            if !r.url.is_empty() {
+                                ui.hyperlink_to("前往下载", &r.url);
+                            }
+                            if !r.notes.is_empty() {
+                                ui.add_space(2.0);
+                                ui.label(
+                                    egui::RichText::new(format!("更新说明：{}", r.notes))
+                                        .size(12.0)
+                                        .color(theme::TEXT_SECONDARY),
+                                );
+                            }
+                        } else {
+                            ui.label(
+                                egui::RichText::new(format!("已是最新版本 (v{})", r.latest))
+                                    .size(12.0)
+                                    .color(fg),
+                            );
+                        }
+                    }
+                }
+            });
     }
 }
