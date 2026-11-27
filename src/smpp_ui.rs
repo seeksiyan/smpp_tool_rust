@@ -26,14 +26,19 @@ const COLOR_ERROR: egui::Color32 = egui::Color32::from_rgb(0xDC, 0x26, 0x26);
 const COLOR_OK: egui::Color32 = egui::Color32::from_rgb(0x16, 0xA3, 0x4A);
 /// 连接中（警告琥珀）
 const COLOR_WARN: egui::Color32 = egui::Color32::from_rgb(0xD9, 0x77, 0x06);
-/// 发送/连接（蓝）
-const COLOR_SEND: egui::Color32 = egui::Color32::from_rgb(0x25, 0x63, 0xEB);
 /// 次要信息/说明文字（灰）
 const COLOR_MUTED: egui::Color32 = egui::Color32::from_rgb(0x6B, 0x72, 0x80);
 /// 主要文字（深灰）
 const TEXT_DARK: egui::Color32 = egui::Color32::from_rgb(0x1F, 0x29, 0x37);
 /// 未选中命令页签（浅蓝链接）
 const COLOR_LINK: egui::Color32 = egui::Color32::from_rgb(0x3B, 0x82, 0xF6);
+
+// 日志控制台（深色底专用配色）
+const LOG_BG: egui::Color32 = egui::Color32::from_rgb(0x17, 0x1B, 0x22);
+const LOG_ERROR: egui::Color32 = egui::Color32::from_rgb(0xF8, 0x71, 0x71);
+const LOG_OK: egui::Color32 = egui::Color32::from_rgb(0x4A, 0xDE, 0x80);
+const LOG_SEND: egui::Color32 = egui::Color32::from_rgb(0x93, 0xC5, 0xFD);
+const LOG_MUTED: egui::Color32 = egui::Color32::from_rgb(0x9A, 0xA3, 0xB0);
 
 /// 日志条目：文本 + 颜色 + 可复制的 message_id
 struct LogEntry {
@@ -42,31 +47,30 @@ struct LogEntry {
     copy: Option<String>,
 }
 
-/// 按日志前缀分级着色
+/// 按日志前缀分级着色（深色底配色）
 fn log_color(text: &str) -> egui::Color32 {
     if text.starts_with("[错误]") || text.starts_with("[断开]") {
-        COLOR_ERROR
+        LOG_ERROR
     } else if text.starts_with("[发送]") || text.starts_with("[连接]") {
-        COLOR_SEND
+        LOG_SEND
     } else if text.starts_with("[接收]") {
-        COLOR_OK
+        LOG_OK
     } else {
-        COLOR_MUTED
+        LOG_MUTED
     }
 }
 
-/// 大区块：深色加粗标题 + 内容 + 底部分隔线
+/// 大区块：深色加粗标题 + 内容
 fn section(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(4.0);
     ui.label(egui::RichText::new(title).strong().size(16.0).color(TEXT_DARK));
     ui.add_space(4.0);
     body(ui);
     ui.add_space(8.0);
-    ui.separator();
 }
 
-/// 参考图风格的输入字段：加粗小标签 + 输入框（caption 为空则省略说明）
-fn field(
+/// 纵向输入字段：小标签 + 固定宽输入框（caption 为空则省略说明）
+fn vfield(
     ui: &mut egui::Ui,
     width: f32,
     label: &str,
@@ -76,7 +80,7 @@ fn field(
     dirty: &mut bool,
 ) {
     ui.vertical(|ui| {
-        ui.label(egui::RichText::new(label).strong().size(12.0).color(TEXT_DARK));
+        ui.label(egui::RichText::new(label).strong().size(11.0).color(TEXT_DARK));
         let mut edit = egui::TextEdit::singleline(text).desired_width(width);
         if secret {
             edit = edit.password(true);
@@ -89,6 +93,7 @@ fn field(
             *dirty = true;
         }
     });
+    ui.add_space(2.0);
 }
 
 /// 统计项：加粗数值 + 灰色说明
@@ -97,19 +102,6 @@ fn stat(ui: &mut egui::Ui, value: &str, caption: &str) {
         ui.label(egui::RichText::new(value).strong().size(13.0).color(TEXT_DARK));
         ui.label(egui::RichText::new(caption).size(10.0).color(COLOR_MUTED));
     });
-}
-
-/// 状态灯：绿=已绑定、琥珀=连接中、红=未绑定
-fn status_lamp(ui: &mut egui::Ui, bound: bool, connecting: bool) {
-    let (color, text) = if bound {
-        (COLOR_OK, "Bound")
-    } else if connecting {
-        (COLOR_WARN, "Connecting")
-    } else {
-        (COLOR_ERROR, "Unbound")
-    };
-    ui.label(egui::RichText::new("●").color(color).size(13.0));
-    ui.label(egui::RichText::new(text).color(color).strong());
 }
 
 /// 可持久化字段（不含密码，凭据仅存内存）
@@ -192,6 +184,8 @@ pub struct SmppUi {
     handle: Option<SmppHandle>,
     events: Option<Receiver<SmppEvent>>,
     log: Vec<LogEntry>,
+    /// 日志关键字过滤（不持久化）
+    log_filter: String,
     dirty: bool,
 }
 
@@ -224,6 +218,7 @@ impl SmppUi {
             handle: None,
             events: None,
             log: Vec::new(),
+            log_filter: String::new(),
             dirty: false,
         }
     }
@@ -385,10 +380,23 @@ impl SmppUi {
         }
     }
 
-    /// 顶栏右侧常驻状态摘要：状态灯 + host:port + bind 模式
+    /// 顶栏右侧常驻状态摘要：状态胶囊 + host:port + bind 模式
     pub fn header_status(&mut self, ui: &mut egui::Ui) {
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            status_lamp(ui, self.bound, self.connecting);
+            let (bg, text) = if self.bound {
+                (COLOR_OK, "Bound")
+            } else if self.connecting {
+                (COLOR_WARN, "Connecting")
+            } else {
+                (COLOR_ERROR, "Unbound")
+            };
+            egui::Frame::default()
+                .fill(bg)
+                .corner_radius(egui::CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(8, 2))
+                .show(ui, |ui| {
+                    ui.label(egui::RichText::new(text).strong().size(11.0).color(egui::Color32::WHITE));
+                });
             if !self.host.trim().is_empty() {
                 ui.monospace(
                     egui::RichText::new(format!("{}:{}", self.host.trim(), self.port.trim()))
@@ -617,59 +625,81 @@ impl SmppUi {
     pub fn show(&mut self, ui: &mut egui::Ui) {
         self.poll();
 
-        // 连接区：紧凑字段行（仅必要说明）
+        // 双栏：左 = 会话配置（低频，固定宽），右 = 主工作区（高频，占满剩余）
         ui.horizontal(|ui| {
-            field(ui, 170.0, "Host", "", false, &mut self.host, &mut self.dirty);
-            field(ui, 55.0, "Port", "", false, &mut self.port, &mut self.dirty);
-            field(ui, 120.0, "System ID", "", false, &mut self.system_id, &mut self.dirty);
-            field(ui, 120.0, "Password", "仅存内存，不落盘", true, &mut self.password, &mut self.dirty);
-            field(ui, 100.0, "System Type", "", false, &mut self.system_type, &mut self.dirty);
-            ui.vertical(|ui| {
-                ui.label(egui::RichText::new("Version").strong().size(12.0).color(TEXT_DARK));
-                egui::ComboBox::from_id_salt("smpp_version")
-                    .selected_text(match self.version {
-                        SmppVersion::V34 => "v3.4 (0x34)",
-                        SmppVersion::V5 => "v5 (0x50)",
-                    })
-                    .show_ui(ui, |ui| {
-                        if ui.selectable_value(&mut self.version, SmppVersion::V34, "v3.4 (0x34)").clicked()
-                            || ui.selectable_value(&mut self.version, SmppVersion::V5, "v5 (0x50)").clicked()
+            // ---- 左栏：会话配置 ----
+            // 注意：Frame 内容会继承父级 horizontal 布局，需显式切换为 top_down
+            egui::Frame::default()
+                .fill(egui::Color32::WHITE)
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(12))
+                .show(ui, |ui| {
+                    ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                        ui.set_min_width(276.0);
+                        ui.label(egui::RichText::new("连接").strong().size(14.0).color(TEXT_DARK));
+                        ui.add_space(2.0);
+                        vfield(ui, 250.0, "Host", "", false, &mut self.host, &mut self.dirty);
+                        vfield(ui, 250.0, "Port", "", false, &mut self.port, &mut self.dirty);
+                        vfield(ui, 250.0, "System ID", "", false, &mut self.system_id, &mut self.dirty);
+                        vfield(ui, 250.0, "Password", "仅存内存，不落盘", true, &mut self.password, &mut self.dirty);
+                        vfield(ui, 250.0, "System Type", "", false, &mut self.system_type, &mut self.dirty);
+                        ui.vertical(|ui| {
+                            ui.label(egui::RichText::new("Version").strong().size(11.0).color(TEXT_DARK));
+                            egui::ComboBox::from_id_salt("smpp_version")
+                                .selected_text(match self.version {
+                                    SmppVersion::V34 => "v3.4 (0x34)",
+                                    SmppVersion::V5 => "v5 (0x50)",
+                                })
+                                .show_ui(ui, |ui| {
+                                    if ui.selectable_value(&mut self.version, SmppVersion::V34, "v3.4 (0x34)").clicked()
+                                        || ui.selectable_value(&mut self.version, SmppVersion::V5, "v5 (0x50)").clicked()
+                                    {
+                                        self.dirty = true;
+                                    }
+                                });
+                        });
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut self.use_tls, "TLS").changed() {
+                                self.dirty = true;
+                            }
+                            if self.use_tls && ui.checkbox(&mut self.accept_invalid_certs, "忽略证书").changed() {
+                                self.dirty = true;
+                            }
+                        });
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("+ TRX").clicked() {
+                                self.bind_mode = BindMode::Trx;
+                                self.bind();
+                            }
+                            if ui.button("+ TX").clicked() {
+                                self.bind_mode = BindMode::Tx;
+                                self.bind();
+                            }
+                            if ui.button("+ RX").clicked() {
+                                self.bind_mode = BindMode::Rx;
+                                self.bind();
+                            }
+                        });
+                        ui.add_space(2.0);
+                        if ui
+                            .add_enabled(
+                                self.bound,
+                                egui::Button::new("Unbind").min_size(egui::vec2(250.0, 28.0)),
+                            )
+                            .clicked()
+                            && let Some(h) = &self.handle
                         {
-                            self.dirty = true;
+                            h.unbind();
                         }
                     });
-            });
-        });
-        // bind 按钮组 + TLS + 状态灯
-        ui.horizontal(|ui| {
-            if ui.button("+ TRX").clicked() {
-                self.bind_mode = BindMode::Trx;
-                self.bind();
-            }
-            if ui.button("+ TX-only").clicked() {
-                self.bind_mode = BindMode::Tx;
-                self.bind();
-            }
-            if ui.button("+ RX-only").clicked() {
-                self.bind_mode = BindMode::Rx;
-                self.bind();
-            }
-            if ui.add_enabled(self.bound, egui::Button::new("Unbind")).clicked()
-                && let Some(h) = &self.handle
-            {
-                h.unbind();
-            }
-            if ui.checkbox(&mut self.use_tls, "TLS").changed() {
-                self.dirty = true;
-            }
-            if self.use_tls && ui.checkbox(&mut self.accept_invalid_certs, "忽略证书校验").changed() {
-                self.dirty = true;
-            }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                status_lamp(ui, self.bound, self.connecting);
-            });
-        });
-        ui.separator();
+                });
+
+            // ---- 右栏：主工作区 ----
+            ui.vertical(|ui| {
+                // 限制内容宽度，避免右缘被窗口裁切
+                ui.set_max_width((ui.available_width() - 8.0).max(300.0));
 
         section(ui, "Commands", |ui| {
             // 命令页签（链接样式，选中高亮）
@@ -834,19 +864,41 @@ impl SmppUi {
         });
 
         section(ui, "Log", |ui| {
-            // 控制台质感：浅灰底、占满剩余高度
+            // 过滤 + 清空
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.log_filter)
+                        .desired_width(220.0)
+                        .hint_text("过滤关键字..."),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("清空日志").clicked() {
+                        self.log.clear();
+                    }
+                });
+            });
+            // 控制台：深色底 + 彩色等宽文字，占满剩余高度
             egui::Frame::default()
-                .fill(egui::Color32::from_rgb(0xF7, 0xF8, 0xFA))
-                .corner_radius(egui::CornerRadius::same(6))
-                .inner_margin(egui::Margin::same(8))
+                .fill(LOG_BG)
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::same(10))
                 .show(ui, |ui| {
                     egui::ScrollArea::vertical()
                         .stick_to_bottom(true)
-                        .max_height((ui.available_height() - 40.0).max(160.0))
+                        .auto_shrink([false, false])
+                        // 纵向布局中 available_height 是扣除上方内容后的剩余高度，
+                        // 限制在 140-260 之间：剩余够就占满，不够时保底
+                        .max_height(ui.available_height().clamp(140.0, 260.0))
                         .show(ui, |ui| {
+                            let filter = self.log_filter.trim().to_lowercase();
                             for entry in &self.log {
+                                if !filter.is_empty() && !entry.text.to_lowercase().contains(&filter) {
+                                    continue;
+                                }
                                 ui.horizontal_wrapped(|ui| {
-                                    ui.monospace(egui::RichText::new(&entry.text).color(entry.color).size(12.0));
+                                    ui.monospace(
+                                        egui::RichText::new(&entry.text).color(entry.color).size(12.0),
+                                    );
                                     if let Some(id) = &entry.copy
                                         && ui.small_button("复制").clicked()
                                     {
@@ -856,10 +908,9 @@ impl SmppUi {
                             }
                         });
                 });
-            if ui.button("清空日志").clicked() {
-                self.log.clear();
-            }
         });
+            }); // 右栏
+        }); // 双栏
     }
 
     /// 标记配置有改动待保存（由 app 层读取并落盘）

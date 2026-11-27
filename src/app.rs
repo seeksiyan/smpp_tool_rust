@@ -76,21 +76,22 @@ fn install_cjk_font(ctx: &egui::Context) {
 /// 定制浅色主题（对齐参考图）：白底、蓝色强调、浅灰说明与分隔、统一圆角。
 fn install_theme(ctx: &egui::Context) {
     let accent = egui::Color32::from_rgb(0x25, 0x63, 0xEB);
-    let white = egui::Color32::WHITE;
     ctx.set_theme(egui::Theme::Light);
     ctx.all_styles_mut(|style| {
         let v = &mut style.visuals;
-        v.panel_fill = white; // 窗口背景
-        v.window_fill = white; // 弹出层背景
-        v.extreme_bg_color = white; // 输入框白底
+        v.panel_fill = egui::Color32::from_rgb(0xF7, 0xF8, 0xFA); // 窗口底（极浅灰，衬托白色栏）
+        v.window_fill = egui::Color32::WHITE; // 弹出层背景
+        v.extreme_bg_color = egui::Color32::WHITE; // 输入框白底
         v.faint_bg_color = egui::Color32::from_rgb(0xF3, 0xF4, 0xF6); // 弱底色（分隔/条纹）
-        v.widgets.noninteractive.bg_fill = white;
+        v.widgets.noninteractive.bg_fill = egui::Color32::WHITE;
         v.widgets.noninteractive.fg_stroke.color = egui::Color32::from_rgb(0x1F, 0x29, 0x37);
         v.widgets.inactive.bg_fill = egui::Color32::from_rgb(0xF3, 0xF4, 0xF6);
         v.widgets.inactive.bg_stroke.color = egui::Color32::from_rgb(0xD1, 0xD5, 0xDB); // 输入框描边
         v.widgets.inactive.fg_stroke.color = egui::Color32::from_rgb(0x37, 0x41, 0x51);
         v.widgets.hovered.bg_fill = egui::Color32::from_rgb(0xE8, 0xEC, 0xF3);
+        v.widgets.hovered.bg_stroke.color = egui::Color32::from_rgb(0x93, 0xB4, 0xF8); // 悬停描边泛蓝
         v.widgets.active.bg_fill = egui::Color32::from_rgb(0xDB, 0xE2, 0xEE);
+        v.widgets.active.bg_stroke.color = accent; // 聚焦描边为强调色
         v.widgets.hovered.fg_stroke.color = accent;
         v.widgets.active.fg_stroke.color = accent;
         v.selection.bg_fill = egui::Color32::from_rgb(0xD6, 0xE4, 0xFF);
