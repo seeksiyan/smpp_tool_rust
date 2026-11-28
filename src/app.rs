@@ -25,6 +25,9 @@ struct Config {
     last_result: Option<CheckResult>,
     #[serde(default)]
     smpp: SmppPersist,
+    /// 上次探测到的外网 IP，启动时先展示以隐藏网络探测耗时
+    #[serde(default)]
+    last_wan_ip: String,
 }
 
 impl Config {
@@ -66,13 +69,13 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install(&cc.egui_ctx);
         let config_path = config_file();
-        let (last_result, smpp_persist) = Config::load(&config_path)
-            .map(|c| (c.last_result, c.smpp))
+        let (last_result, smpp_persist, last_wan_ip) = Config::load(&config_path)
+            .map(|c| (c.last_result, c.smpp, c.last_wan_ip))
             .unwrap_or_default();
         App {
             show_upgrade: false,
             show_about: false,
-            smpp: SmppUi::from_persist(smpp_persist),
+            smpp: SmppUi::from_persist(smpp_persist, last_wan_ip),
             status: last_result
                 .clone()
                 .map(Status::Done)
@@ -87,6 +90,7 @@ impl App {
         let cfg = Config {
             last_result: self.last_result.clone(),
             smpp: self.smpp.persist(),
+            last_wan_ip: self.smpp.wan_ip().to_string(),
         };
         if let Err(e) = cfg.save(&self.config_path) {
             eprintln!("保存配置失败: {e}");
@@ -197,21 +201,21 @@ impl App {
                 color: egui::Color32::from_black_alpha(8),
             })
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.menu_button("帮助", |ui| {
-                        if ui.button("检查更新").clicked() {
-                            self.show_upgrade = true;
-                        }
-                        if ui.button("关于").clicked() {
-                            self.show_about = true;
-                        }
-                    });
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        self.smpp.header_status(ui);
-                    });
-                });
+                // 左：帮助菜单；右：连接状态（Sides 保证右侧贴边、不溢出）
+                egui::Sides::new().spacing(8.0).show(
+                    ui,
+                    |ui| {
+                        ui.menu_button("帮助", |ui| {
+                            if ui.button("检查更新").clicked() {
+                                self.show_upgrade = true;
+                            }
+                            if ui.button("关于").clicked() {
+                                self.show_about = true;
+                            }
+                        });
+                    },
+                    |ui| self.smpp.header_status(ui),
+                );
             });
     }
 }

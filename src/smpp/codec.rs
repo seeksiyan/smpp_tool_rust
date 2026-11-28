@@ -745,6 +745,8 @@ pub struct DataSm {
     pub dst_ton: u8,
     pub dst_npi: u8,
     pub dst: String,
+    /// ESM class：bit0-1 为 SMSC 回执请求（0x01 表示请求回执）
+    pub esm_class: u8,
     pub registered_delivery: u8,
     pub data_coding: u8,
     /// 内容放 message_payload TLV（可为空）
@@ -760,7 +762,7 @@ pub fn encode_data_sm(seq: u32, p: &DataSm) -> Vec<u8> {
     b.push(p.dst_ton);
     b.push(p.dst_npi);
     put_coctet(&mut b, &p.dst);
-    b.push(0); // esm_class
+    b.push(p.esm_class);
     b.push(p.registered_delivery);
     b.push(p.data_coding);
     if !p.payload.is_empty() {
@@ -1562,6 +1564,7 @@ mod tests {
                 dst_ton: 1,
                 dst_npi: 1,
                 dst: "123".into(),
+                esm_class: 0x01,
                 registered_delivery: 1,
                 data_coding: 8,
                 payload: vec![0x41, 0x42],
@@ -1569,6 +1572,8 @@ mod tests {
         );
         let (_, id, _, _) = header_of(&f);
         assert_eq!(id, DATA_SM);
+        // body 尾部：esm_class=0x01、registered_delivery=0x01、data_coding=0x08
+        assert_eq!(&f[f.len() - 9..f.len() - 6], &[0x01, 0x01, 0x08]);
         assert_eq!(&f[f.len() - 6..], &[0x04, 0x24, 0x00, 0x02, 0x41, 0x42]);
         // 响应
         let mut body = Vec::new();

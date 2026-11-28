@@ -248,6 +248,114 @@ fn cmd_stat_pill(ui: &mut egui::Ui, name: &str, sent: u64, recv: u64) {
     painter.galley(rect.min + egui::vec2(5.0, 1.0), galley, theme::TEXT_SECONDARY);
 }
 
+/// data_coding → 字符集名称（用于分段/内容统计展示）
+fn charset_name(data_coding: u8) -> &'static str {
+    match data_coding {
+        0 => "GSM7",
+        1 => "ASCII",
+        8 => "UCS2",
+        _ => "未知",
+    }
+}
+
+/// 本机出口 IP：向目标地址发起一次 UDP connect（不发送数据），读取系统选定的本地地址
+/// 先按 IPv4 尝试，目标仅解析到 IPv6 时再按 IPv6 尝试
+fn local_ip_for(host: &str, port: u16) -> Option<String> {
+    for bind in ["0.0.0.0:0", "[::]:0"] {
+        let Ok(sock) = std::net::UdpSocket::bind(bind) else {
+            continue;
+        };
+        if sock.connect((host, port)).is_err() {
+            continue;
+        }
+        if let Ok(addr) = sock.local_addr() {
+            let ip = addr.ip();
+            if !ip.is_unspecified() {
+                return Some(ip.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 本机是否有全局 IPv6 出口（不发包，仅让系统按路由选源地址并校验地址类型）
+fn has_global_ipv6() -> bool {
+    let Ok(sock) = std::net::UdpSocket::bind("[::]:0") else {
+        return false;
+    };
+    if sock.connect(("2606:4700:4700::1111", 80)).is_err() {
+        return false;
+    }
+    match sock.local_addr().map(|a| a.ip()) {
+        Ok(std::net::IpAddr::V6(v6)) => {
+            let seg0 = v6.segments()[0];
+            // 排除未指定 / 环回 / 链路本地(fe80::/10) / 唯一本地(fc00::/7)
+            !(v6.is_unspecified()
+                || v6.is_loopback()
+                || seg0 & 0xffc0 == 0xfe80
+                || seg0 & 0xfe00 == 0xfc00)
+        }
+        _ => false,
+    }
+}
+
+/// 查询本机外网 IP：并发请求多个公共回显服务
+/// 无 IPv6 出口时拿到 IPv4 立即返回；有 v6 出口时多等 500ms 争取 IPv6
+fn fetch_wan_ip() -> Option<String> {
+    const URLS: [&str; 6] = [
+        "https://6.ipw.cn",        // 纯 IPv6（国内节点，最快）
+        "https://4.ipw.cn",        // IPv4（国内节点）
+        "https://api6.ipify.org",  // 纯 IPv6
+        "https://api64.ipify.org", // 双栈，按连通性返回 v4/v6
+        "http://api64.ipify.org",  // 双栈（无 TLS 握手）
+        "https://ifconfig.me/ip",  // 兜底
+    ];
+    let (tx, rx) = mpsc::channel();
+    for url in URLS {
+        let tx = tx.clone();
+        std::thread::spawn(move || {
+            let ip = ureq::get(url)
+                .timeout(Duration::from_secs(3))
+                .call()
+                .ok()
+                .and_then(|r| r.into_string().ok())
+                .map(|b| b.trim().to_string())
+                .filter(|s| s.parse::<std::net::IpAddr>().is_ok());
+            let _ = tx.send(ip);
+        });
+    }
+    drop(tx);
+
+    let overall = Instant::now() + Duration::from_secs(3);
+    // 仅在本机确实有全局 IPv6 出口时才为首个 v4 结果多等一会儿以争取 v6
+    let v6_grace = if has_global_ipv6() {
+        Duration::from_millis(500)
+    } else {
+        Duration::ZERO
+    };
+    let mut v4: Option<String> = None;
+    let mut deadline = overall;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        match rx.recv_timeout(deadline - now) {
+            Ok(Some(ip)) if ip.contains(':') => return Some(ip),
+            Ok(Some(ip)) => {
+                if v4.is_none() {
+                    v4 = Some(ip);
+                    // 只在首个 v4 到达时设定一次宽限，避免被后续响应不断推迟
+                    deadline = deadline.min(Instant::now() + v6_grace);
+                }
+            }
+            Ok(None) => {}
+            Err(_) => break,
+        }
+    }
+    v4
+}
+
 /// 当前本地时间（HH:MM:SS），用于负载测试起止时间展示
 fn now_hms() -> String {
     chrono::Local::now().format("%H:%M:%S").to_string()
@@ -355,6 +463,12 @@ pub struct SmppUi {
     accept_invalid_certs: bool,
     /// 正在建立连接（绑定按钮禁用反馈）
     connecting: bool,
+    /// 本机出口 IP（连接时探测，顶部状态区展示）
+    local_ip: String,
+    /// 外网 IP（启动与绑定时后台探测），为空表示未取到
+    wan_ip: String,
+    /// 外网 IP 探测结果通道
+    wan_rx: Option<Receiver<Option<String>>>,
     cmd_sel: CmdSel,
     /// 顶层页签：false=消息发送，true=负载测试
     show_load_test: bool,
@@ -442,6 +556,9 @@ impl SmppUi {
             accept_invalid_certs: false,
             connecting: false,
             cmd_sel: CmdSel::SubmitSm,
+            local_ip: String::new(),
+            wan_ip: String::new(),
+            wan_rx: None,
             show_load_test: false,
             msg_id: String::new(),
             bound: false,
@@ -481,8 +598,10 @@ impl SmppUi {
         }
     }
 
-    pub fn from_persist(p: SmppPersist) -> Self {
+    pub fn from_persist(p: SmppPersist, cached_wan_ip: String) -> Self {
         let mut ui = SmppUi::new();
+        // 先展示上次探测到的外网 IP，再后台刷新，避免每次启动都等待网络
+        ui.wan_ip = cached_wan_ip;
         if !p.host.is_empty() {
             ui.host = p.host;
         }
@@ -496,7 +615,21 @@ impl SmppUi {
         ui.use_tls = p.use_tls;
         ui.bind_mode = p.bind_mode;
         ui.version = p.version;
+        // Host 已是 IP（无需 DNS）时立即得到本机出口 IP，先给出一个可见结果
+        if let (Ok(ip), Ok(port)) = (
+            ui.host.trim().parse::<std::net::IpAddr>(),
+            ui.port.trim().parse::<u16>(),
+        ) {
+            ui.local_ip = local_ip_for(&ip.to_string(), port).unwrap_or_default();
+        }
+        // 启动即后台探测外网 IP，不阻塞首帧
+        ui.refresh_wan_ip();
         ui
+    }
+
+    /// 当前展示的外网 IP（用于持久化缓存）
+    pub fn wan_ip(&self) -> &str {
+        &self.wan_ip
     }
 
     pub fn persist(&self) -> SmppPersist {
@@ -538,6 +671,20 @@ impl SmppUi {
 
     /// 处理会话事件
     fn poll(&mut self) {
+        // 外网 IP 探测结果（后台线程回传）
+        if let Some(rx) = &self.wan_rx
+            && let Ok(res) = rx.try_recv()
+        {
+            self.wan_rx = None;
+            // 探测失败时保留上次结果（含缓存），避免把可用 IP 清空
+            if let Some(ip) = res
+                && ip != self.wan_ip
+            {
+                self.wan_ip = ip;
+                // 标记脏数据，让外层把新的外网 IP 写入配置缓存
+                self.dirty = true;
+            }
+        }
         let mut got = Vec::new();
         if let Some(rx) = &self.events {
             while let Ok(ev) = rx.try_recv() {
@@ -797,6 +944,16 @@ impl SmppUi {
         } else {
             1.0
         };
+        // 右端先放本机 IP，再放绑定状态，形成「… 绑定状态 本机IP」的顺序
+        // 优先展示外网 IP（IPv4/IPv6 均可），取不到时回退到本机出口 IP
+        if !self.wan_ip.is_empty() {
+            theme::chip_mono(ui, &format!("本机 {}", self.wan_ip));
+        } else if !self.local_ip.is_empty() {
+            theme::chip_mono(ui, &format!("本机 {}", self.local_ip));
+        } else if self.wan_rx.is_some() {
+            // 探测中给出即时反馈，避免看起来"没反应"
+            theme::chip_mono(ui, "本机 检测中…");
+        }
         theme::status_pill(ui, text, dot, bg, fg, dot_alpha);
         if !self.host.trim().is_empty() {
             theme::chip_mono(ui, &format!("{}:{}", self.host.trim(), self.port.trim()));
@@ -809,6 +966,18 @@ impl SmppUi {
                 BindMode::Rx => "RX",
             },
         );
+    }
+
+    /// 后台刷新外网 IP（不阻塞 UI，失败则清空显示）
+    fn refresh_wan_ip(&mut self) {
+        if self.wan_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.wan_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(fetch_wan_ip());
+        });
     }
 
     fn bind(&mut self) {
@@ -838,6 +1007,9 @@ impl SmppUi {
             version: self.version,
         };
         let (handle, events) = spawn_session(cfg);
+        // 记录本机出口 IP，供顶部状态区展示
+        self.local_ip = local_ip_for(self.host.trim(), port).unwrap_or_default();
+        self.refresh_wan_ip();
         self.handle = Some(handle);
         self.events = Some(events);
         self.connecting = true;
@@ -945,9 +1117,26 @@ impl SmppUi {
             self.push_log("[错误] 源地址超过 21 字节".into());
             return;
         }
-        if sel == CmdSel::DataSm && self.dst.trim().len() > 21 {
-            self.push_log("[错误] 目标地址超过 21 字节".into());
-            return;
+        if sel == CmdSel::DataSm {
+            // data_sm 只有单个 destination_addr，且没有 short_message 字段，
+            // 内容必须走 message_payload TLV，空内容会被网关判为非法长度
+            let dst = self.dst.trim();
+            if dst.is_empty() {
+                self.push_log("[错误] DataSM 目标地址不能为空".into());
+                return;
+            }
+            if dst.contains(',') || dst.contains(';') {
+                self.push_log("[错误] DataSM 仅支持单个目标地址，请移除分隔符".into());
+                return;
+            }
+            if dst.len() > 21 {
+                self.push_log("[错误] 目标地址超过 21 字节".into());
+                return;
+            }
+            if self.message.is_empty() {
+                self.push_log("[错误] DataSM 内容不能为空（内容经 message_payload TLV 传输）".into());
+                return;
+            }
         }
         if sel == CmdSel::BroadcastSm {
             // BroadcastSM 仅 SMPP v5 存在
@@ -981,6 +1170,8 @@ impl SmppUi {
                     dst_ton: self.dst_ton,
                     dst_npi: self.dst_npi,
                     dst: self.dst.trim().to_string(),
+                    // data_sm 的 esm_class bit0-1 表达 SMSC 回执请求
+                    esm_class: if self.req_dlr { 0x01 } else { 0x00 },
                     registered_delivery: if self.req_dlr { 1 } else { 0 },
                     data_coding,
                     payload,
@@ -1839,6 +2030,10 @@ impl SmppUi {
         if self.load_running || self.load_pending_start || self.load_init_pending > 0 || waiting_late {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
+        // 外网 IP 探测中，定时重绘以尽快显示结果
+        if self.wan_rx.is_some() {
+            ui.ctx().request_repaint_after(Duration::from_millis(100));
+        }
 
         let avail_w = ui.available_width();
         let avail_rect = ui.available_rect_before_wrap();
@@ -2263,10 +2458,16 @@ impl SmppUi {
                         theme::form_label(ui, "目标地址");
                         ui.horizontal(|ui| {
                             ui.spacing_mut().item_spacing.x = 8.0;
+                            // DataSM 只携带单个 destination_addr
+                            let hint = if sel == CmdSel::DataSm {
+                                "单个目标地址"
+                            } else {
+                                "多个地址用逗号分隔"
+                            };
                             let e = ui.add(
                                 text_edit(&mut self.dst)
                                     .desired_width(170.0)
-                                    .hint_text("多个地址用逗号分隔"),
+                                    .hint_text(hint),
                             );
                             combo(ui, "dst_ton", "TON", &mut self.dst_ton, TONS);
                             combo(ui, "dst_npi", "NPI", &mut self.dst_npi, NPIS);
@@ -2358,12 +2559,15 @@ impl SmppUi {
                         {
                             self.message.clear();
                         }
-                        if theme::button(ui, "UCS-2 · 3 段", BtnKind::Ghost, 0.0, true).clicked()
-                        {
-                            self.message = "中文测试短信，".repeat(28);
-                        }
-                        if theme::button(ui, "GSM · 3 段", BtnKind::Ghost, 0.0, true).clicked() {
-                            self.message = format!("{}END", "abc123 ".repeat(50));
+                        // 分段示例只对 SubmitSM 有意义（data_sm/replace_sm 不做 UDH 分段）
+                        if sel == CmdSel::SubmitSm {
+                            if theme::button(ui, "UCS-2 · 3 段", BtnKind::Ghost, 0.0, true).clicked()
+                            {
+                                self.message = "中文测试短信，".repeat(28);
+                            }
+                            if theme::button(ui, "GSM · 3 段", BtnKind::Ghost, 0.0, true).clicked() {
+                                self.message = format!("{}END", "abc123 ".repeat(50));
+                            }
                         }
                         if theme::button(ui, "UCS-2 · 1 段", BtnKind::Ghost, 0.0, true).clicked()
                         {
@@ -2411,12 +2615,7 @@ impl SmppUi {
                     match codec::build_message_parts(&self.message, self.encoding, self.udh_ref) {
                         Ok(parts) if !parts.is_empty() => {
                             let bits: usize = parts.iter().map(|p| p.payload.len() * 8).sum();
-                            let charset = match parts[0].data_coding {
-                                0 => "GSM7",
-                                1 => "ASCII",
-                                8 => "UCS2",
-                                _ => "未知",
-                            };
+                            let charset = charset_name(parts[0].data_coding);
                             theme::stat(ui, &format!("{} 段", parts.len()), "分段");
                             theme::stat(
                                 ui,
@@ -2427,6 +2626,23 @@ impl SmppUi {
                         }
                         Ok(_) => {
                             theme::caption(ui, "输入内容后显示分段统计");
+                        }
+                        Err(e) => {
+                            ui.label(egui::RichText::new(e).size(11.0).color(theme::DANGER_TEXT));
+                        }
+                    }
+                } else if sel == CmdSel::DataSm {
+                    // DataSM 单条提交，内容整体写入 message_payload TLV
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    match codec::encode_message(&self.message, self.encoding) {
+                        Ok((data_coding, payload)) => {
+                            theme::stat(ui, "1 条", "提交");
+                            theme::stat(
+                                ui,
+                                &format!("{} 字符", self.message.chars().count()),
+                                &format!("{} 字节", payload.len()),
+                            );
+                            theme::stat(ui, charset_name(data_coding), "message_payload");
                         }
                         Err(e) => {
                             ui.label(egui::RichText::new(e).size(11.0).color(theme::DANGER_TEXT));
