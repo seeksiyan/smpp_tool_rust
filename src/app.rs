@@ -22,9 +22,6 @@ enum Status {
 /// 本地持久化配置（与 exe 同目录的 config.json）
 #[derive(Serialize, Deserialize, Default)]
 struct Config {
-    /// GitHub 仓库（owner/repo），兼容旧配置里的 check_url 字段
-    #[serde(default, alias = "check_url")]
-    check_repo: String,
     last_result: Option<CheckResult>,
     #[serde(default)]
     smpp: SmppPersist,
@@ -53,16 +50,10 @@ fn config_file() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("config.json"))
 }
 
-fn default_check_repo() -> String {
-    updater::DEFAULT_REPO.to_string()
-}
-
 pub struct App {
     /// 检查更新弹窗是否打开
     show_upgrade: bool,
     smpp: SmppUi,
-    /// GitHub 仓库（owner/repo）
-    check_repo: String,
     status: Status,
     last_result: Option<CheckResult>,
     rx: Option<mpsc::Receiver<Result<CheckResult, String>>>,
@@ -73,15 +64,12 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install(&cc.egui_ctx);
         let config_path = config_file();
-        let (check_repo, last_result, smpp_persist) = Config::load(&config_path)
-            .map(|c| (c.check_repo, c.last_result, c.smpp))
+        let (last_result, smpp_persist) = Config::load(&config_path)
+            .map(|c| (c.last_result, c.smpp))
             .unwrap_or_default();
-        // 旧配置里的 JSON 地址无法解析为仓库标识时回落到默认仓库
-        let check_repo = updater::normalize_repo(&check_repo).unwrap_or_else(|_| default_check_repo());
         App {
             show_upgrade: false,
             smpp: SmppUi::from_persist(smpp_persist),
-            check_repo,
             status: last_result
                 .clone()
                 .map(Status::Done)
@@ -94,7 +82,6 @@ impl App {
 
     fn save_config(&self) {
         let cfg = Config {
-            check_repo: self.check_repo.clone(),
             last_result: self.last_result.clone(),
             smpp: self.smpp.persist(),
         };
@@ -104,13 +91,11 @@ impl App {
     }
 
     fn start_check(&mut self) {
-        let repo = self.check_repo.trim().to_string();
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.status = Status::Checking;
-        self.save_config();
         std::thread::spawn(move || {
-            let _ = tx.send(updater::check_github(&repo));
+            let _ = tx.send(updater::check_github(updater::DEFAULT_REPO));
         });
     }
 
@@ -249,21 +234,6 @@ impl App {
             });
         });
         theme::divider(ui, 10.0);
-
-        theme::label(ui, "GitHub 仓库");
-        ui.add_space(4.0);
-        let edit = ui.add(
-            egui::TextEdit::singleline(&mut self.check_repo)
-                .hint_text("owner/repo，如 vonjia/smpp_tool_rust")
-                .desired_width(f32::INFINITY)
-                .margin(egui::Margin::symmetric(10, 6)),
-        );
-        if edit.lost_focus() {
-            self.save_config();
-        }
-        ui.add_space(2.0);
-        theme::caption(ui, "读取该仓库 Releases 的最新 tag 与当前版本比较");
-        ui.add_space(10.0);
 
         let checking = self.status == Status::Checking;
         let clicked = theme::button(ui, "检查更新", BtnKind::Primary, 108.0, !checking).clicked();
