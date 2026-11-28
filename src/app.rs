@@ -199,17 +199,6 @@ impl App {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 8.0;
-                    ui.label(
-                        egui::RichText::new("SMPP")
-                            .font(egui::FontId::new(15.0, theme::semibold()))
-                            .color(theme::ACCENT),
-                    );
-                    ui.label(
-                        egui::RichText::new("Tool")
-                            .font(egui::FontId::new(15.0, theme::semibold()))
-                            .color(theme::TEXT),
-                    );
-                    ui.add_space(4.0);
                     ui.menu_button("帮助", |ui| {
                         if ui.button("检查更新").clicked() {
                             self.show_upgrade = true;
@@ -342,7 +331,7 @@ impl App {
                         .color(theme::TEXT)
                         .line_height(Some(23.0)),
                 );
-                theme::caption(ui, &format!("SMPP Tool v{}", updater::CURRENT_VERSION));
+                theme::caption(ui, &format!("SMPP Tool - v{}", updater::CURRENT_VERSION));
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 if theme::button(ui, "关闭", BtnKind::Ghost, 0.0, true).clicked() {

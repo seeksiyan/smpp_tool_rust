@@ -14,7 +14,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     // 版本号放在系统标题栏，避免占用界面空间
-    let title = format!("SMPP Tool v{}", env!("CARGO_PKG_VERSION"));
+    let title = format!("SMPP Tool - v{}", env!("CARGO_PKG_VERSION"));
     eframe::run_native(
         &title,
         options,
