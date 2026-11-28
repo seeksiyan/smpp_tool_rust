@@ -53,6 +53,8 @@ fn config_file() -> PathBuf {
 pub struct App {
     /// 检查更新弹窗是否打开
     show_upgrade: bool,
+    /// 关于弹窗是否打开
+    show_about: bool,
     smpp: SmppUi,
     status: Status,
     last_result: Option<CheckResult>,
@@ -69,6 +71,7 @@ impl App {
             .unwrap_or_default();
         App {
             show_upgrade: false,
+            show_about: false,
             smpp: SmppUi::from_persist(smpp_persist),
             status: last_result
                 .clone()
@@ -141,32 +144,42 @@ impl eframe::App for App {
 
                 self.smpp.show(ui);
 
-                // 检查更新弹窗：居中模态 + 暗色遮罩
+                // 检查更新 / 关于：居中模态 + 暗色遮罩
                 if self.show_upgrade {
-                    let modal = egui::Modal::new(egui::Id::unique("upgrade_modal"))
-                        .backdrop_color(egui::Color32::from_black_alpha(90))
-                        .frame(
-                            egui::Frame::new()
-                                .fill(theme::SURFACE)
-                                .stroke(egui::Stroke::new(1.0, theme::BORDER))
-                                .corner_radius(egui::CornerRadius::same(14))
-                                .inner_margin(egui::Margin::same(20))
-                                .shadow(egui::epaint::Shadow {
-                                    offset: [0, 12],
-                                    blur: 36,
-                                    spread: 0,
-                                    color: egui::Color32::from_black_alpha(48),
-                                }),
-                        )
-                        .show(ui.ctx(), |ui| {
-                            self.show_upgrade_ui(ui);
-                        });
-                    if modal.should_close() {
+                    let keep = modal(ui, "upgrade_modal", |ui| self.show_upgrade_ui(ui));
+                    if !keep {
                         self.show_upgrade = false;
+                    }
+                }
+                if self.show_about {
+                    let keep = modal(ui, "about_modal", |ui| self.show_about_ui(ui));
+                    if !keep {
+                        self.show_about = false;
                     }
                 }
             });
     }
+}
+
+/// 居中模态弹窗：暗色遮罩 + 圆角卡片，返回 false 表示应关闭
+fn modal(ui: &mut egui::Ui, id: &str, body: impl FnOnce(&mut egui::Ui)) -> bool {
+    let modal = egui::Modal::new(egui::Id::unique(id))
+        .backdrop_color(egui::Color32::from_black_alpha(90))
+        .frame(
+            egui::Frame::new()
+                .fill(theme::SURFACE)
+                .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                .corner_radius(egui::CornerRadius::same(14))
+                .inner_margin(egui::Margin::same(20))
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 12],
+                    blur: 36,
+                    spread: 0,
+                    color: egui::Color32::from_black_alpha(48),
+                }),
+        )
+        .show(ui.ctx(), |ui| body(ui));
+    !modal.should_close()
 }
 
 impl App {
@@ -196,11 +209,13 @@ impl App {
                             .font(egui::FontId::new(15.0, theme::semibold()))
                             .color(theme::TEXT),
                     );
-                    theme::chip(ui, &format!("v{}", updater::CURRENT_VERSION));
                     ui.add_space(4.0);
                     ui.menu_button("帮助", |ui| {
                         if ui.button("检查更新").clicked() {
                             self.show_upgrade = true;
+                        }
+                        if ui.button("关于").clicked() {
+                            self.show_about = true;
                         }
                     });
 
@@ -314,5 +329,45 @@ impl App {
                     }
                 }
             });
+    }
+
+    /// 关于页面：版本、能力概览、仓库与构建信息
+    fn show_about_ui(&mut self, ui: &mut egui::Ui) {
+        ui.set_width(440.0);
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.label(
+                    egui::RichText::new("关于")
+                        .font(egui::FontId::new(17.0, theme::semibold()))
+                        .color(theme::TEXT)
+                        .line_height(Some(23.0)),
+                );
+                theme::caption(ui, &format!("SMPP Tool v{}", updater::CURRENT_VERSION));
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                if theme::button(ui, "关闭", BtnKind::Ghost, 0.0, true).clicked() {
+                    self.show_about = false;
+                }
+            });
+        });
+        theme::divider(ui, 10.0);
+
+        theme::label(ui, "SMPP 3.4 / 5.0 协议客户端测试工具");
+        ui.add_space(6.0);
+        for line in [
+            "会话绑定：TRX / TX / RX",
+            "提交类：SubmitSM、SubmitMulti、DataSM",
+            "管理类：QuerySM、CancelSM、ReplaceSM、BroadcastSM",
+            "负载测试：多连接压测、速率与指令统计",
+            "升级检测：GitHub Releases 最新版本",
+        ] {
+            theme::caption(ui, &format!("· {line}"));
+        }
+
+        ui.add_space(8.0);
+        let repo_url = format!("https://github.com/{}", updater::DEFAULT_REPO);
+        ui.hyperlink_to("项目仓库", &repo_url);
+        ui.add_space(4.0);
+        theme::caption(ui, "构建：Rust + egui · 协议参考 SMPP v3.4 Issue 1.2");
     }
 }

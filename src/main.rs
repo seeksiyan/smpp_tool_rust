@@ -13,8 +13,10 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([880.0, 660.0]),
         ..Default::default()
     };
+    // 版本号放在系统标题栏，避免占用界面空间
+    let title = format!("SMPP Tool v{}", env!("CARGO_PKG_VERSION"));
     eframe::run_native(
-        "SMPP Tool",
+        &title,
         options,
         Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
     )
