@@ -25,6 +25,9 @@ const NPIS: &[(u8, &str)] = &[(0, "未知"), (1, "ISDN/E164"), (8, "国内")];
 /// 折叠态左栏宽度（窄条）
 const RAIL_W: f32 = 52.0;
 
+/// 全部发完后等待剩余响应的宽限期（秒），从最后一条发出的时刻起算
+const RESP_GRACE_SECS: f64 = 60.0;
+
 /// 日志条目：文本 + 颜色 + 可复制的 message_id
 struct LogEntry {
     text: String,
@@ -202,7 +205,12 @@ const CMD_STATS: &[(&str, Option<u32>, u32)] = &[
         Some(codec::SUBMIT_SM),
         codec::SUBMIT_SM_RESP,
     ),
-    ("DeliverSM/Resp", Some(codec::DELIVER_SM), codec::DELIVER_SM),
+    // 接收侧 DeliverSM 需要回 deliver_sm_resp，故发送侧统计该响应
+    (
+        "DeliverSM/Resp",
+        Some(codec::DELIVER_SM_RESP),
+        codec::DELIVER_SM,
+    ),
     ("QuerySM/Resp", Some(codec::QUERY_SM), codec::QUERY_SM_RESP),
     ("CancelSM/Resp", Some(codec::CANCEL_SM), codec::CANCEL_SM_RESP),
     (
@@ -385,6 +393,8 @@ pub struct SmppUi {
     load_fail: usize,
     /// 限流错误（status=0x58）计数
     load_throttled: usize,
+    /// 统计窗口：本轮测试开始后保持为 true，结束后仍接收迟到的响应，重置时关闭
+    load_collecting: bool,
     load_start: Option<Instant>,
     /// 结束时刻（None 表示未结束或运行中）
     load_end: Option<Instant>,
@@ -455,6 +465,7 @@ impl SmppUi {
             load_ok: 0,
             load_fail: 0,
             load_throttled: 0,
+            load_collecting: false,
             load_start: None,
             load_end: None,
             load_begin_at: None,
@@ -748,6 +759,15 @@ impl SmppUi {
                 }
                 SmppEvent::RecvPdu { cmd } => {
                     *self.cmd_recv.entry(cmd).or_insert(0) += 1;
+                }
+                SmppEvent::Stat { cmd, sent } => {
+                    // 自动应答类 PDU：只计数不写日志
+                    let map = if sent {
+                        &mut self.cmd_sent
+                    } else {
+                        &mut self.cmd_recv
+                    };
+                    *map.entry(cmd).or_insert(0) += 1;
                 }
                 SmppEvent::Log(line) => self.push_log(format!("[会话] {line}")),
             }
@@ -1061,6 +1081,12 @@ impl SmppUi {
         self.load_sent > 0 || self.load_ok > 0 || self.load_fail > 0 || self.load_throttled > 0
     }
 
+    /// 已发出但还没收到响应的条数（成功+失败+限流+未响应 = 实际发送）
+    fn load_unanswered(&self) -> usize {
+        self.load_sent
+            .saturating_sub(self.load_ok + self.load_fail + self.load_throttled)
+    }
+
     /// 结束计时并返回总耗时（秒）
     fn close_load_timer(&mut self) -> f64 {
         self.load_running = false;
@@ -1084,6 +1110,7 @@ impl SmppUi {
         self.load_start_sys = None;
         self.load_next = None;
         self.load_seqs.clear();
+        self.load_collecting = false;
     }
 
     /// 多连接模式下已绑定成功的连接数
@@ -1139,13 +1166,27 @@ impl SmppUi {
             version: self.version,
         };
         let (tx, rx) = mpsc::channel::<LoadEvent>();
-        // 逐帧错峰建连：先记录任务，由 tick_init_workers 按间隔创建
         let init_ms = self.load_init_interval();
         self.load_ev_rx = Some(rx);
-        self.load_ev_tx = Some(tx);
-        self.load_init_cfg = Some(cfg.clone());
+        // 建连放在独立线程里按固定间隔逐条进行，不受界面帧率影响
+        let (new_tx, new_rx) = mpsc::channel::<SmppHandle>();
+        self.load_new_rx = Some(new_rx);
         self.load_init_pending = threads;
-        self.load_init_next = Instant::now();
+        let step = Duration::from_millis(init_ms);
+        let session_cfg = cfg.clone();
+        std::thread::spawn(move || {
+            for i in 0..threads {
+                if i > 0 && !step.is_zero() {
+                    std::thread::sleep(step);
+                }
+                let handle = spawn_load_session(session_cfg.clone(), tx.clone());
+                if let Err(e) = new_tx.send(handle) {
+                    // 界面已取消建连：释放该会话后退出
+                    e.0.unbind();
+                    break;
+                }
+            }
+        });
         self.push_log(format!(
             "[负载] 初始化 {threads} 条连接（间隔 {init_ms}ms）…（{}:{}，{}）",
             cfg.host,
@@ -1168,27 +1209,34 @@ impl SmppUi {
             .min(10_000)
     }
 
-    /// 按设定间隔逐条创建负载连接（每帧调用，避免一次性建连冲击网关）
-    fn tick_init_workers(&mut self) {
-        if self.load_init_pending == 0 {
-            return;
+    /// 收取建连线程回传的会话句柄（每帧调用）
+    fn poll_new_workers(&mut self) {
+        let mut got = Vec::new();
+        if let Some(rx) = &self.load_new_rx {
+            while let Ok(handle) = rx.try_recv() {
+                got.push(handle);
+            }
         }
-        let (Some(cfg), Some(tx)) = (self.load_init_cfg.clone(), self.load_ev_tx.clone()) else {
-            self.load_init_pending = 0;
-            return;
-        };
-        let step = Duration::from_millis(self.load_init_interval());
-        let now = Instant::now();
-        while self.load_init_pending > 0 && now >= self.load_init_next {
-            let handle = spawn_load_session(cfg.clone(), tx.clone());
+        for handle in got {
             self.load_workers.push(LoadWorker {
                 handle,
                 bound: false,
                 sent: 0,
-                next: now,
+                next: Instant::now(),
             });
-            self.load_init_pending -= 1;
-            self.load_init_next += step;
+            self.load_init_pending = self.load_init_pending.saturating_sub(1);
+        }
+        if self.load_init_pending == 0 {
+            self.load_new_rx = None;
+        }
+    }
+
+    /// 断开已初始化的负载连接（unbind 后释放，保留测试结果）
+    fn disconnect_load_workers(&mut self) {
+        let n = self.load_workers.len();
+        self.close_load_workers();
+        if n > 0 {
+            self.push_log(format!("[负载] 已断开 {n} 条连接"));
         }
     }
 
@@ -1199,8 +1247,7 @@ impl SmppUi {
         }
         self.load_workers.clear();
         self.load_ev_rx = None;
-        self.load_ev_tx = None;
-        self.load_init_cfg = None;
+        self.load_new_rx = None;
         self.load_init_pending = 0;
         self.load_pending_start = false;
     }
@@ -1225,7 +1272,8 @@ impl SmppUi {
                     }
                 }
                 LoadEvent::Resp { status } => {
-                    if !self.load_running {
+                    // 测试结束后仍可能收到迟到响应，只要本轮统计窗口未重置就计入
+                    if !self.load_collecting {
                         continue;
                     }
                     if status == 0 {
@@ -1242,6 +1290,13 @@ impl SmppUi {
                     self.stop_load("负载连接断开");
                     self.close_load_workers();
                 }
+                // 负载连接上的指令收发也计入日志卡片统计条
+                LoadEvent::Sent(cmd) => {
+                    *self.cmd_sent.entry(cmd).or_insert(0) += 1;
+                }
+                LoadEvent::Recv(cmd) => {
+                    *self.cmd_recv.entry(cmd).or_insert(0) += 1;
+                }
             }
         }
     }
@@ -1253,6 +1308,7 @@ impl SmppUi {
         let interval = self.load_interval();
         let dst = self.dst.trim().to_string();
         self.reset_load();
+        self.load_collecting = true;
         let now = Instant::now();
         for w in &mut self.load_workers {
             w.sent = 0;
@@ -1303,15 +1359,6 @@ impl SmppUi {
                         text_edit(&mut self.load_interval_ms)
                             .desired_width(56.0)
                             .hint_text("100"),
-                    );
-                    theme::caption(ui, "ms");
-                });
-                ui.horizontal(|ui| {
-                    theme::caption(ui, "初始化间隔");
-                    ui.add(
-                        text_edit(&mut self.load_init_ms)
-                            .desired_width(56.0)
-                            .hint_text("10"),
                     );
                     theme::caption(ui, "ms");
                 });
@@ -1386,22 +1433,42 @@ impl SmppUi {
                     // 切换回单连接时释放已建立的连接
                     self.close_load_workers();
                 }
+                // 初始化间隔：控制逐条建连（绑定）的节奏
+                theme::caption(ui, "初始化间隔");
+                ui.add_enabled(
+                    self.load_init_pending == 0,
+                    text_edit(&mut self.load_init_ms)
+                        .desired_width(56.0)
+                        .hint_text("10"),
+                );
+                theme::caption(ui, "ms");
             });
+            // 初始化完成后按钮切换为「断开连接」，点击对已初始化连接执行 unbind
+            let workers_ready = self.load_workers_ready();
+            let init_label = if workers_ready {
+                "断开连接"
+            } else {
+                "初始化连接"
+            };
             if theme::button(
                 ui,
-                "初始化连接",
+                init_label,
                 BtnKind::Secondary,
                 96.0,
                 self.load_multi && !self.load_running,
             )
             .clicked()
             {
-                self.init_load_workers();
+                if workers_ready {
+                    self.disconnect_load_workers();
+                } else {
+                    self.init_load_workers();
+                }
             }
             if self.load_running {
+                // 停止测试只结束发送，已初始化的连接保持绑定状态
                 if theme::button(ui, "停止测试", BtnKind::Primary, 120.0, true).clicked() {
                     self.stop_load("手动停止");
-                    self.close_load_workers();
                 }
             } else {
                 let can = self.load_threads_num() > 0
@@ -1415,8 +1482,8 @@ impl SmppUi {
                 if self.load_has_data()
                     && theme::button(ui, "重置", BtnKind::Secondary, 80.0, true).clicked()
                 {
+                    // 重置只清空统计，不动连接状态
                     self.reset_load();
-                    self.close_load_workers();
                 }
             }
             theme::caption(
@@ -1467,6 +1534,7 @@ impl SmppUi {
             theme::stat(ui, &format!("{}", self.load_ok), "成功");
             theme::stat(ui, &format!("{}", self.load_fail), "失败");
             theme::stat(ui, &format!("{}", self.load_throttled), "限流错误");
+            theme::stat(ui, &format!("{}", self.load_unanswered()), "未响应");
             theme::stat(
                 ui,
                 self.load_begin_at.as_deref().unwrap_or("--:--:--"),
@@ -1536,6 +1604,7 @@ impl SmppUi {
             return;
         }
         self.reset_load();
+        self.load_collecting = true;
         let now = Instant::now();
         self.load_start = Some(now);
         self.load_begin_at = Some(now_hms());
@@ -1558,8 +1627,12 @@ impl SmppUi {
         let secs = self.close_load_timer();
         self.load_seqs.clear();
         self.push_log(format!(
-            "[负载] 停止（{reason}）：已发 {}，成功 {}，失败 {}，限流错误 {}，响应耗时 {secs:.2}s",
-            self.load_sent, self.load_ok, self.load_fail, self.load_throttled
+            "[负载] 停止（{reason}）：已发 {}，成功 {}，失败 {}，限流错误 {}，未响应 {}，响应耗时 {secs:.2}s",
+            self.load_sent,
+            self.load_ok,
+            self.load_fail,
+            self.load_throttled,
+            self.load_unanswered()
         ));
     }
 
@@ -1589,18 +1662,15 @@ impl SmppUi {
             return;
         }
 
-        // 已全部发出：等待响应到齐；超时（预计耗时 + 60s）则停止汇总
+        // 已全部发出：等待响应到齐；从"最后一条发出时刻"起算宽限期（发送耗时受帧率影响，不能用理论值）
         if self.load_sent >= total {
             if self.load_seqs.is_empty() {
                 self.finish_load();
-            } else {
-                let expect = total as f64 * interval as f64 / (threads as f64 * 1000.0);
-                if self
-                    .load_start
-                    .is_some_and(|t| t.elapsed().as_secs_f64() > expect + 60.0)
-                {
-                    self.stop_load("等待响应超时");
-                }
+            } else if self
+                .load_last_send
+                .is_some_and(|t| t.elapsed().as_secs_f64() > RESP_GRACE_SECS)
+            {
+                self.stop_load("等待响应超时");
             }
             return;
         }
@@ -1670,15 +1740,13 @@ impl SmppUi {
             self.finish_load();
             return;
         }
-        // 已发完：等待残余响应，超时（预计耗时 + 60s）后停止
+        // 已发完：等待残余响应，从"最后一条发出时刻"起算宽限期（保留连接，迟到响应仍可计入）
         if self.load_sent >= total {
-            let expect = total as f64 * interval as f64 / (threads as f64 * 1000.0);
             if self
-                .load_start
-                .is_some_and(|t| t.elapsed().as_secs_f64() > expect + 60.0)
+                .load_last_send
+                .is_some_and(|t| t.elapsed().as_secs_f64() > RESP_GRACE_SECS)
             {
                 self.stop_load("等待响应超时");
-                self.close_load_workers();
             }
             return;
         }
@@ -1748,18 +1816,27 @@ impl SmppUi {
             0.0
         };
         self.push_log(format!(
-            "[负载] 完成：计划 {total} 条 / 已发 {}，成功 {}，失败 {}，限流错误 {}，响应耗时 {secs:.2}s（发送耗时 {send_secs:.2}s），发送速率 {send_rate:.2} 条/秒，响应速率 {resp_rate:.2} 条/秒",
-            self.load_sent, self.load_ok, self.load_fail, self.load_throttled
+            "[负载] 完成：计划 {total} 条 / 已发 {}，成功 {}，失败 {}，限流错误 {}，未响应 {}，响应耗时 {secs:.2}s（发送耗时 {send_secs:.2}s），发送速率 {send_rate:.2} 条/秒，响应速率 {resp_rate:.2} 条/秒",
+            self.load_sent,
+            self.load_ok,
+            self.load_fail,
+            self.load_throttled,
+            self.load_unanswered()
         ));
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui) {
         self.poll();
-        self.tick_init_workers();
-        self.tick_load();
+        self.poll_new_workers();
         self.poll_load_events();
-        // 负载测试进行中、等待连接就绪或仍在建连时持续刷新
-        if self.load_running || self.load_pending_start || self.load_init_pending > 0 {
+        self.tick_load();
+        // 负载测试进行中、等待连接就绪、仍在建连，或结束后还有未响应时持续刷新
+        let waiting_late = self.load_collecting
+            && self.load_unanswered() > 0
+            && self
+                .load_end
+                .is_some_and(|e| e.elapsed().as_secs_f64() < RESP_GRACE_SECS);
+        if self.load_running || self.load_pending_start || self.load_init_pending > 0 || waiting_late {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
 

@@ -100,6 +100,8 @@ pub enum SmppEvent {
     },
     /// 成功读取一帧（统计接收指令数，不含日志文本）
     RecvPdu { cmd: u32 },
+    /// 仅计数，不产生日志（用于自动应答类 PDU，如 deliver_sm_resp）
+    Stat { cmd: u32, sent: bool },
     Log(String),
 }
 
@@ -189,13 +191,17 @@ pub enum LoadEvent {
     Bound,
     Resp { status: u32 },
     Down(String),
+    /// 本连接发出的指令（仅计数）
+    Sent(u32),
+    /// 本连接收到的指令（仅计数）
+    Recv(u32),
 }
 
 /// 创建一条负载测试会话，复用 spawn_session，并把事件转发到 out
 pub fn spawn_load_session(cfg: SmppConfig, out: Sender<LoadEvent>) -> SmppHandle {
     let (handle, rx) = spawn_session(cfg);
     std::thread::spawn(move || {
-        // 只转发负载关注的三类事件，断开后结束转发线程
+        // 只转发负载关注的事件（绑定/响应/断链/指令计数），断开后结束转发线程
         loop {
             let ev = match rx.recv() {
                 Ok(ev) => ev,
@@ -205,6 +211,15 @@ pub fn spawn_load_session(cfg: SmppConfig, out: Sender<LoadEvent>) -> SmppHandle
                 SmppEvent::Bound => LoadEvent::Bound,
                 SmppEvent::SubmitResp { status, .. } => LoadEvent::Resp { status },
                 SmppEvent::Disconnected(msg) => LoadEvent::Down(msg),
+                SmppEvent::Sent { cmd, .. } => LoadEvent::Sent(cmd),
+                SmppEvent::RecvPdu { cmd } => LoadEvent::Recv(cmd),
+                SmppEvent::Stat { cmd, sent } => {
+                    if sent {
+                        LoadEvent::Sent(cmd)
+                    } else {
+                        LoadEvent::Recv(cmd)
+                    }
+                }
                 _ => continue,
             };
             let down = matches!(fwd, LoadEvent::Down(_));
@@ -503,16 +518,29 @@ fn run_session(
                             });
                             let resp = codec::encode_deliver_sm_resp(seq, 0, "");
                             let _ = write_pdu(&r_shared, &resp);
+                            // 自动应答不写日志，只计入发送指令统计
+                            let _ = r_event_tx.send(SmppEvent::Stat {
+                                cmd: codec::DELIVER_SM_RESP,
+                                sent: true,
+                            });
                         }
                         Ok(Pdu::EnquireLink { seq }) => {
                             let resp = codec::encode_enquire_link_resp(seq);
                             let _ = write_pdu(&r_shared, &resp);
+                            let _ = r_event_tx.send(SmppEvent::Stat {
+                                cmd: codec::ENQUIRE_LINK_RESP,
+                                sent: true,
+                            });
                             let _ = r_event_tx
                                 .send(SmppEvent::Log(format!("心跳请求 seq={seq} | PDU: {raw}")));
                         }
                         Ok(Pdu::Unbind { seq }) => {
                             let resp = codec::encode_unbind_resp(seq);
                             let _ = write_pdu(&r_shared, &resp);
+                            let _ = r_event_tx.send(SmppEvent::Stat {
+                                cmd: codec::UNBIND_RESP,
+                                sent: true,
+                            });
                             r_closed.store(true, Ordering::SeqCst);
                             let _ = r_event_tx
                                 .send(SmppEvent::Log(format!("对端解绑请求 seq={seq} | PDU: {raw}")));
