@@ -22,7 +22,9 @@ enum Status {
 /// 本地持久化配置（与 exe 同目录的 config.json）
 #[derive(Serialize, Deserialize, Default)]
 struct Config {
-    check_url: String,
+    /// GitHub 仓库（owner/repo），兼容旧配置里的 check_url 字段
+    #[serde(default, alias = "check_url")]
+    check_repo: String,
     last_result: Option<CheckResult>,
     #[serde(default)]
     smpp: SmppPersist,
@@ -51,15 +53,16 @@ fn config_file() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("config.json"))
 }
 
-fn default_check_url() -> String {
-    "http://127.0.0.1:8080/update.example.json".to_string()
+fn default_check_repo() -> String {
+    updater::DEFAULT_REPO.to_string()
 }
 
 pub struct App {
     /// 检查更新弹窗是否打开
     show_upgrade: bool,
     smpp: SmppUi,
-    check_url: String,
+    /// GitHub 仓库（owner/repo）
+    check_repo: String,
     status: Status,
     last_result: Option<CheckResult>,
     rx: Option<mpsc::Receiver<Result<CheckResult, String>>>,
@@ -70,18 +73,15 @@ impl App {
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         theme::install(&cc.egui_ctx);
         let config_path = config_file();
-        let (check_url, last_result, smpp_persist) = Config::load(&config_path)
-            .map(|c| (c.check_url, c.last_result, c.smpp))
+        let (check_repo, last_result, smpp_persist) = Config::load(&config_path)
+            .map(|c| (c.check_repo, c.last_result, c.smpp))
             .unwrap_or_default();
-        let check_url = if check_url.is_empty() {
-            default_check_url()
-        } else {
-            check_url
-        };
+        // 旧配置里的 JSON 地址无法解析为仓库标识时回落到默认仓库
+        let check_repo = updater::normalize_repo(&check_repo).unwrap_or_else(|_| default_check_repo());
         App {
             show_upgrade: false,
             smpp: SmppUi::from_persist(smpp_persist),
-            check_url,
+            check_repo,
             status: last_result
                 .clone()
                 .map(Status::Done)
@@ -94,7 +94,7 @@ impl App {
 
     fn save_config(&self) {
         let cfg = Config {
-            check_url: self.check_url.clone(),
+            check_repo: self.check_repo.clone(),
             last_result: self.last_result.clone(),
             smpp: self.smpp.persist(),
         };
@@ -104,18 +104,13 @@ impl App {
     }
 
     fn start_check(&mut self) {
-        let url = self.check_url.trim().to_string();
+        let repo = self.check_repo.trim().to_string();
         let (tx, rx) = mpsc::channel();
         self.rx = Some(rx);
         self.status = Status::Checking;
         self.save_config();
         std::thread::spawn(move || {
-            let res = if url.is_empty() {
-                Err("升级源地址为空".to_string())
-            } else {
-                updater::check_update(&url)
-            };
-            let _ = tx.send(res);
+            let _ = tx.send(updater::check_github(&repo));
         });
     }
 
@@ -255,11 +250,11 @@ impl App {
         });
         theme::divider(ui, 10.0);
 
-        theme::label(ui, "升级源地址");
+        theme::label(ui, "GitHub 仓库");
         ui.add_space(4.0);
         let edit = ui.add(
-            egui::TextEdit::singleline(&mut self.check_url)
-                .hint_text("https://example.com/update.json")
+            egui::TextEdit::singleline(&mut self.check_repo)
+                .hint_text("owner/repo，如 vonjia/smpp_tool_rust")
                 .desired_width(f32::INFINITY)
                 .margin(egui::Margin::symmetric(10, 6)),
         );
@@ -267,7 +262,7 @@ impl App {
             self.save_config();
         }
         ui.add_space(2.0);
-        theme::caption(ui, "需返回 {version, url, notes} 结构的 JSON");
+        theme::caption(ui, "读取该仓库 Releases 的最新 tag 与当前版本比较");
         ui.add_space(10.0);
 
         let checking = self.status == Status::Checking;
