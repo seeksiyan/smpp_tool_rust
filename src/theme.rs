@@ -52,12 +52,28 @@ pub const LOG_MUTED: Color32 = Color32::from_rgb(0x8B, 0x94, 0xA7);
 pub const LOG_OK: Color32 = Color32::from_rgb(0x4A, 0xDE, 0x80);
 pub const LOG_SEND: Color32 = Color32::from_rgb(0x7D, 0xB7, 0xFF);
 pub const LOG_ERROR: Color32 = Color32::from_rgb(0xFF, 0x8A, 0x8A);
+/// 日志：标签/徽章底色
+pub const LOG_TAG_BG: Color32 = Color32::from_rgb(0x1C, 0x24, 0x33);
+/// 日志：原始 PDU 十六进制文字
+pub const LOG_PDU: Color32 = Color32::from_rgb(0x9F, 0xAD, 0xC4);
+/// 日志：原始 PDU 底色
+pub const LOG_PDU_BG: Color32 = Color32::from_rgb(0x17, 0x1E, 0x2B);
+/// 日志：解析与 hex 之间的分隔符 ||
+pub const LOG_PDU_SEP: Color32 = Color32::from_rgb(0xF7, 0x8F, 0xB2);
+/// 日志：PDU 头 command_length
+pub const LOG_HDR_LEN: Color32 = Color32::from_rgb(0xE8, 0xB4, 0x6E);
+/// 日志：PDU 头 command_id
+pub const LOG_HDR_CMD: Color32 = Color32::from_rgb(0x7D, 0xB7, 0xFF);
+/// 日志：PDU 头 command_status
+pub const LOG_HDR_STATUS: Color32 = Color32::from_rgb(0xC7, 0x92, 0xEA);
+/// 日志：PDU 头 sequence_number
+pub const LOG_HDR_SEQ: Color32 = Color32::from_rgb(0x6F, 0xD8, 0xD0);
 
 // ---------- 规范 ----------
 /// 卡片间距
-pub const GAP: f32 = 12.0;
+pub const GAP: f32 = 4.0;
 /// 卡片内边距
-pub const CARD_PAD: i8 = 16;
+pub const CARD_PAD: i8 = 6;
 pub const RADIUS_CARD: u8 = 12;
 pub const RADIUS_CTRL: u8 = 8;
 /// 标准控件高度
@@ -78,13 +94,19 @@ pub fn install(ctx: &egui::Context) {
     ctx.all_styles_mut(|style| {
         // 字体层级：标题 > 正文 > 按钮 > 说明 > 等宽
         style.text_styles = [
+            (egui::TextStyle::Heading, FontId::new(16.0, semibold())),
             (
-                egui::TextStyle::Heading,
-                FontId::new(16.0, semibold()),
+                egui::TextStyle::Body,
+                FontId::new(13.0, FontFamily::Proportional),
             ),
-            (egui::TextStyle::Body, FontId::new(13.0, FontFamily::Proportional)),
-            (egui::TextStyle::Button, FontId::new(13.0, FontFamily::Proportional)),
-            (egui::TextStyle::Small, FontId::new(11.0, FontFamily::Proportional)),
+            (
+                egui::TextStyle::Button,
+                FontId::new(13.0, FontFamily::Proportional),
+            ),
+            (
+                egui::TextStyle::Small,
+                FontId::new(11.0, FontFamily::Proportional),
+            ),
             (
                 egui::TextStyle::Monospace,
                 FontId::new(12.0, FontFamily::Monospace),
@@ -267,11 +289,16 @@ fn install_fonts(ctx: &egui::Context) {
 // ---------- 通用容器 ----------
 /// 白色卡片：1px 描边 + 12px 圆角 + 极轻投影
 pub fn card() -> egui::Frame {
+    card_with_pad(CARD_PAD)
+}
+
+/// 指定内边距的卡片（用于折叠窄条等紧凑容器）
+pub fn card_with_pad(pad: i8) -> egui::Frame {
     egui::Frame::new()
         .fill(SURFACE)
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(CornerRadius::same(RADIUS_CARD))
-        .inner_margin(Margin::same(CARD_PAD))
+        .inner_margin(Margin::same(pad))
         .shadow(Shadow {
             offset: [0, 1],
             blur: 3,
@@ -329,8 +356,11 @@ pub fn field(
     width: f32,
 ) -> egui::Response {
     ui.vertical(|ui| {
-        label(ui, label_text);
-        ui.add_space(4.0);
+        // label_text 为空时不渲染标题（绑定后收起配置项标题）
+        if !label_text.is_empty() {
+            label(ui, label_text);
+            ui.add_space(2.0);
+        }
         let mut edit = egui::TextEdit::singleline(text)
             .desired_width(width)
             .margin(Margin::symmetric(10, 6))
@@ -397,7 +427,13 @@ pub fn button(
     let pressed = enabled && resp.is_pointer_button_down_on();
 
     let (base, hover_bg, active_bg, fg, border) = if !enabled {
-        (SURFACE_SOFT, SURFACE_SOFT, SURFACE_SOFT, DISABLED_TEXT, BORDER)
+        (
+            SURFACE_SOFT,
+            SURFACE_SOFT,
+            SURFACE_SOFT,
+            DISABLED_TEXT,
+            BORDER,
+        )
     } else {
         match kind {
             BtnKind::Primary => (
@@ -424,7 +460,11 @@ pub fn button(
         }
     };
 
-    let bg = if pressed { active_bg } else { mix(base, hover_bg, hover) };
+    let bg = if pressed {
+        active_bg
+    } else {
+        mix(base, hover_bg, hover)
+    };
     if bg != Color32::TRANSPARENT {
         ui.painter().rect(
             rect,
@@ -434,13 +474,8 @@ pub fn button(
             StrokeKind::Inside,
         );
     }
-    ui.painter().text(
-        rect.center(),
-        egui::Align2::CENTER_CENTER,
-        text,
-        font,
-        fg,
-    );
+    ui.painter()
+        .text(rect.center(), egui::Align2::CENTER_CENTER, text, font, fg);
 
     if enabled {
         resp.on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -451,6 +486,7 @@ pub fn button(
 
 /// 分段页签：选中实心强调色，未选中悬停泛蓝
 pub fn tabs(ui: &mut egui::Ui, labels: &[&str], selected: usize) -> Option<usize> {
+    let enabled = ui.is_enabled();
     let mut clicked = None;
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
@@ -460,19 +496,34 @@ pub fn tabs(ui: &mut egui::Ui, labels: &[&str], selected: usize) -> Option<usize
                 .painter()
                 .layout_no_wrap((*label).to_owned(), font.clone(), TEXT);
             let size = egui::vec2(galley.size().x + 24.0, 28.0);
-            let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-            let active = i == selected;
-            let hover = ui
-                .ctx()
-                .animate_bool_with_time(resp.id, resp.hovered(), 0.12);
-
-            if active {
-                ui.painter().rect_filled(rect, CornerRadius::same(7), ACCENT);
+            let sense = if enabled {
+                egui::Sense::click()
             } else {
-                let bg = mix(Color32::TRANSPARENT, ACCENT_SOFT, hover);
+                egui::Sense::hover()
+            };
+            let (rect, resp) = ui.allocate_exact_size(size, sense);
+            let active = i == selected;
+            let hover = if enabled {
+                ui.ctx()
+                    .animate_bool_with_time(resp.id, resp.hovered(), 0.12)
+            } else {
+                0.0
+            };
+
+            // 禁用态：选中项保留浅色底，未选中项灰化，明确"只读"
+            let bg = if active {
+                if enabled { ACCENT } else { ACCENT_SOFT }
+            } else if enabled {
+                mix(Color32::TRANSPARENT, ACCENT_SOFT, hover)
+            } else {
+                Color32::TRANSPARENT
+            };
+            if bg != Color32::TRANSPARENT {
                 ui.painter().rect_filled(rect, CornerRadius::same(7), bg);
             }
-            let fg = if active {
+            let fg = if !enabled {
+                if active { ACCENT } else { DISABLED_TEXT }
+            } else if active {
                 Color32::WHITE
             } else {
                 mix(TEXT_SECONDARY, ACCENT, hover)
@@ -480,7 +531,7 @@ pub fn tabs(ui: &mut egui::Ui, labels: &[&str], selected: usize) -> Option<usize
             ui.painter()
                 .text(rect.center(), egui::Align2::CENTER_CENTER, *label, font, fg);
 
-            if resp.clicked() {
+            if resp.clicked() && enabled {
                 clicked = Some(i);
             }
         }
@@ -505,12 +556,14 @@ pub fn status_pill(
     let width = galley.size().x + 30.0;
     let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
 
-    ui.painter()
-        .rect_filled(rect, CornerRadius::same(12), bg);
+    ui.painter().rect_filled(rect, CornerRadius::same(12), bg);
     let alpha = (255.0 * dot_alpha.clamp(0.0, 1.0)).round() as u8;
     let dot_color = Color32::from_rgba_unmultiplied(dot.r(), dot.g(), dot.b(), alpha);
-    ui.painter()
-        .circle_filled(egui::pos2(rect.left() + 10.0, rect.center().y), 3.2, dot_color);
+    ui.painter().circle_filled(
+        egui::pos2(rect.left() + 10.0, rect.center().y),
+        3.2,
+        dot_color,
+    );
     ui.painter().text(
         egui::pos2(rect.left() + 18.0, rect.center().y),
         egui::Align2::LEFT_CENTER,
@@ -536,8 +589,13 @@ pub fn chip(ui: &mut egui::Ui, text: &str) -> egui::Response {
         Stroke::new(1.0, BORDER),
         StrokeKind::Inside,
     );
-    ui.painter()
-        .text(rect.center(), egui::Align2::CENTER_CENTER, text, font, MUTED);
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        text,
+        font,
+        MUTED,
+    );
     resp
 }
 
@@ -599,8 +657,13 @@ pub fn mini_button(ui: &mut egui::Ui, text: &str) -> egui::Response {
         .animate_bool_with_time(resp.id, resp.hovered(), 0.12);
     let bg = Color32::from_rgba_unmultiplied(255, 255, 255, (18.0 * hover).round() as u8);
     let border = Color32::from_rgba_unmultiplied(255, 255, 255, 46);
-    ui.painter()
-        .rect(rect, CornerRadius::same(5), bg, Stroke::new(1.0, border), StrokeKind::Inside);
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(5),
+        bg,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
     ui.painter().text(
         rect.center(),
         egui::Align2::CENTER_CENTER,
@@ -616,7 +679,6 @@ pub fn divider(ui: &mut egui::Ui, space: f32) {
     ui.add_space(space);
     let width = ui.available_width();
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 1.0), egui::Sense::hover());
-    ui.painter()
-        .rect_filled(rect, CornerRadius::ZERO, BORDER);
+    ui.painter().rect_filled(rect, CornerRadius::ZERO, BORDER);
     ui.add_space(space);
 }

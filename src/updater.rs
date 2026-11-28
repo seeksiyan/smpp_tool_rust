@@ -1,7 +1,7 @@
 //! 升级检测模块：从 JSON URL 拉取最新版本信息，并与当前程序版本比较。
 
-use serde::{Deserialize, Serialize};
 use semver::Version;
+use serde::{Deserialize, Serialize};
 
 /// 当前程序版本（来自 Cargo.toml）
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -59,7 +59,8 @@ mod tests {
 
     #[test]
     fn detects_newer_version() {
-        let r = parse_and_compare(r#"{"version":"99.0.0","url":"http://a/b.exe","notes":"x"}"#).unwrap();
+        let r = parse_and_compare(r#"{"version":"99.0.0","url":"http://a/b.exe","notes":"x"}"#)
+            .unwrap();
         assert!(r.update_available);
         assert_eq!(r.latest, "99.0.0");
     }

@@ -13,5 +13,9 @@ fn main() -> eframe::Result<()> {
             .with_min_inner_size([880.0, 660.0]),
         ..Default::default()
     };
-    eframe::run_native("SMPP Tool", options, Box::new(|cc| Ok(Box::new(app::App::new(cc)))))
+    eframe::run_native(
+        "SMPP Tool",
+        options,
+        Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
+    )
 }

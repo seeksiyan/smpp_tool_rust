@@ -19,6 +19,7 @@ pub enum BindMode {
 }
 
 /// 会话配置（password 仅在内存中使用，不落盘）
+#[derive(Clone)]
 pub struct SmppConfig {
     pub host: String,
     pub port: u16,
@@ -36,20 +37,69 @@ pub struct SmppConfig {
 pub enum SmppEvent {
     Bound,
     Disconnected(String),
-    SubmitResp { seq: u32, status: u32, message_id: String },
+    SubmitResp {
+        seq: u32,
+        status: u32,
+        message_id: String,
+        /// 原始 PDU hex
+        raw: String,
+    },
     SubmitMultiResp {
         seq: u32,
         status: u32,
         message_id: String,
-        /// 未成功地址: (ton, npi, addr, error_code)
-        unsuccess: Vec<(u8, u8, String, u8)>,
+        /// 未成功地址: (ton, npi, addr, error_status_code)
+        unsuccess: Vec<(u8, u8, String, u32)>,
+        raw: String,
     },
-    QueryResp { seq: u32, status: u32, message_id: String, state: u8, final_date: String },
-    CancelResp { seq: u32, status: u32, message_id: String },
-    ReplaceResp { seq: u32, status: u32, message_id: String },
-    DataResp { seq: u32, status: u32, message_id: String },
-    BroadcastResp { seq: u32, status: u32, message_id: String },
-    Deliver { src: String, dst: String, text: String },
+    QueryResp {
+        seq: u32,
+        status: u32,
+        message_id: String,
+        state: u8,
+        final_date: String,
+        raw: String,
+    },
+    CancelResp {
+        seq: u32,
+        status: u32,
+        message_id: String,
+        raw: String,
+    },
+    ReplaceResp {
+        seq: u32,
+        status: u32,
+        message_id: String,
+        raw: String,
+    },
+    DataResp {
+        seq: u32,
+        status: u32,
+        message_id: String,
+        raw: String,
+    },
+    BroadcastResp {
+        seq: u32,
+        status: u32,
+        message_id: String,
+        raw: String,
+    },
+    Deliver {
+        src: String,
+        dst: String,
+        text: String,
+        /// 编码方式与拼接段摘要，如 "UCS2, 段1/2 ref=1"
+        summary: String,
+        raw: String,
+    },
+    /// 发送方向日志（语义 + 原始 PDU hex）
+    Sent {
+        text: String,
+        /// PDU 的 command_id，用于按指令统计发送数
+        cmd: u32,
+    },
+    /// 成功读取一帧（统计接收指令数，不含日志文本）
+    RecvPdu { cmd: u32 },
     Log(String),
 }
 
@@ -65,6 +115,14 @@ enum SmppCommand {
     Unbind,
 }
 
+/// 分配 SMPP sequence_number：有效范围 1..=0x7FFFFFFF（0 保留，越过高位后回绕）
+fn alloc_seq(seq: &AtomicU32) -> u32 {
+    match seq.fetch_add(1, Ordering::SeqCst) & 0x7FFF_FFFF {
+        0 => 1,
+        v => v,
+    }
+}
+
 /// 会话句柄（clone 后可在任意处发送命令）
 #[derive(Clone)]
 pub struct SmppHandle {
@@ -74,7 +132,7 @@ pub struct SmppHandle {
 
 impl SmppHandle {
     fn next_seq(&self) -> u32 {
-        self.seq.fetch_add(1, Ordering::SeqCst)
+        alloc_seq(&self.seq)
     }
     pub fn submit(&self, p: codec::SubmitSm) -> u32 {
         let seq = self.next_seq();
@@ -124,6 +182,39 @@ pub fn spawn_session(cfg: SmppConfig) -> (SmppHandle, Receiver<SmppEvent>) {
     let seq2 = seq.clone();
     std::thread::spawn(move || run_session(cfg, cmd_rx, event_tx, seq2));
     (SmppHandle { cmd_tx, seq }, event_rx)
+}
+
+/// 负载测试连接事件（精简，避免 UI 处理无关事件）
+pub enum LoadEvent {
+    Bound,
+    Resp { status: u32 },
+    Down(String),
+}
+
+/// 创建一条负载测试会话，复用 spawn_session，并把事件转发到 out
+pub fn spawn_load_session(cfg: SmppConfig, out: Sender<LoadEvent>) -> SmppHandle {
+    let (handle, rx) = spawn_session(cfg);
+    std::thread::spawn(move || {
+        // 只转发负载关注的三类事件，断开后结束转发线程
+        loop {
+            let ev = match rx.recv() {
+                Ok(ev) => ev,
+                Err(_) => break,
+            };
+            let fwd = match ev {
+                SmppEvent::Bound => LoadEvent::Bound,
+                SmppEvent::SubmitResp { status, .. } => LoadEvent::Resp { status },
+                SmppEvent::Disconnected(msg) => LoadEvent::Down(msg),
+                _ => continue,
+            };
+            let down = matches!(fwd, LoadEvent::Down(_));
+            let _ = out.send(fwd);
+            if down {
+                break;
+            }
+        }
+    });
+    handle
 }
 
 /// 统一的流抽象：TLS 时 TlsStream 无法 try_clone，改为共享互斥访问。
@@ -245,7 +336,11 @@ fn run_session(
     {
         Some(s) => s,
         None => {
-            notify(&event_tx, &closed, format!("连接失败: {}:{}", cfg.host, cfg.port));
+            notify(
+                &event_tx,
+                &closed,
+                format!("连接失败: {}:{}", cfg.host, cfg.port),
+            );
             return;
         }
     };
@@ -280,41 +375,83 @@ fn run_session(
         BindMode::Tx => codec::BIND_TRANSMITTER,
         BindMode::Rx => codec::BIND_RECEIVER,
     };
-    let bind_seq = seq.fetch_add(1, Ordering::SeqCst);
-    let bind_frame =
-        codec::encode_bind(bind_id, bind_seq, &cfg.system_id, &cfg.password, &cfg.system_type, cfg.version);
+    let bind_seq = alloc_seq(&seq);
+    let bind_frame = codec::encode_bind(
+        bind_id,
+        bind_seq,
+        &cfg.system_id,
+        &cfg.password,
+        &cfg.system_type,
+        cfg.version,
+    );
     if let Err(e) = write_pdu(&shared, &bind_frame) {
         notify(&event_tx, &closed, e);
         return;
     }
+    // bind 请求未走 send_and_log，单独补发 Sent 事件以便按指令统计发送数
+    let _ = event_tx.send(SmppEvent::Sent {
+        text: format!(
+            "Bind{} seq={bind_seq} | PDU: {}",
+            match cfg.bind_mode {
+                BindMode::Trx => "Transceiver",
+                BindMode::Tx => "Transmitter",
+                BindMode::Rx => "Receiver",
+            },
+            hex_of(&bind_frame)
+        ),
+        cmd: bind_id,
+    });
     let mut bind_buf = Vec::new();
-    match read_frame(&shared, Some(Instant::now() + Duration::from_secs(10)), &mut bind_buf) {
-        Ok(frame) => match codec::decode(&frame) {
-            Ok(Pdu::BindResp { status: 0, system_id, .. }) => {
-                let _ = event_tx.send(SmppEvent::Log(format!(
-                    "已绑定 ({}): {} ({})",
-                    match cfg.bind_mode { BindMode::Trx => "TRX", BindMode::Tx => "TX", BindMode::Rx => "RX" },
-                    system_id, cfg.host
-                )));
-                let _ = event_tx.send(SmppEvent::Bound);
+    match read_frame(
+        &shared,
+        Some(Instant::now() + Duration::from_secs(10)),
+        &mut bind_buf,
+    ) {
+        Ok(frame) => {
+            let raw = hex_of(&frame);
+            // 绑定响应也计入接收指令统计
+            let _ = event_tx.send(SmppEvent::RecvPdu {
+                cmd: frame_cmd(&frame),
+            });
+            match codec::decode(&frame) {
+                Ok(Pdu::BindResp {
+                    status: 0,
+                    system_id,
+                    ..
+                }) => {
+                    let _ = event_tx.send(SmppEvent::Log(format!(
+                        "已绑定 ({}): {} ({}) | PDU: {raw}",
+                        match cfg.bind_mode {
+                            BindMode::Trx => "TRX",
+                            BindMode::Tx => "TX",
+                            BindMode::Rx => "RX",
+                        },
+                        system_id,
+                        cfg.host
+                    )));
+                    let _ = event_tx.send(SmppEvent::Bound);
+                }
+                Ok(Pdu::BindResp { status, .. }) => {
+                    let _ = event_tx.send(SmppEvent::Log(format!("接收 PDU: {raw}")));
+                    notify(
+                        &event_tx,
+                        &closed,
+                        format!("bind 失败: 0x{status:08X} ({})", codec::status_desc(status)),
+                    );
+                    return;
+                }
+                Ok(_) => {
+                    let _ = event_tx.send(SmppEvent::Log(format!("接收 PDU: {raw}")));
+                    notify(&event_tx, &closed, "bind 响应类型异常".into());
+                    return;
+                }
+                Err(e) => {
+                    let _ = event_tx.send(SmppEvent::Log(format!("接收 PDU: {raw}")));
+                    notify(&event_tx, &closed, format!("bind 响应解析失败: {e}"));
+                    return;
+                }
             }
-            Ok(Pdu::BindResp { status, .. }) => {
-                notify(
-                    &event_tx,
-                    &closed,
-                    format!("bind 失败: 0x{status:08X} ({})", codec::status_desc(status)),
-                );
-                return;
-            }
-            Ok(_) => {
-                notify(&event_tx, &closed, "bind 响应类型异常".into());
-                return;
-            }
-            Err(e) => {
-                notify(&event_tx, &closed, format!("bind 响应解析失败: {e}"));
-                return;
-            }
-        },
+        }
         Err(ReadError::Io(e)) => {
             notify(&event_tx, &closed, format!("bind 失败: {e}"));
             return;
@@ -340,67 +477,158 @@ fn run_session(
             match read_frame(&r_shared, None, &mut buf) {
                 Ok(frame) => {
                     last_inbound = Instant::now();
+                    let raw = hex_of(&frame);
+                    // 每成功读出一帧都上报 command_id，供 UI 统计接收指令数
+                    let _ = r_event_tx.send(SmppEvent::RecvPdu {
+                        cmd: frame_cmd(&frame),
+                    });
                     match codec::decode(&frame) {
-                        Ok(Pdu::DeliverSm { seq, src, dst, data_coding, message }) => {
-                            let text = codec::decode_message(data_coding, &message);
-                            let _ = r_event_tx.send(SmppEvent::Deliver { src, dst, text });
+                        Ok(Pdu::DeliverSm {
+                            seq,
+                            esm_class,
+                            src,
+                            dst,
+                            data_coding,
+                            message,
+                        }) => {
+                            let text = codec::decode_deliver(esm_class, data_coding, &message);
+                            let summary =
+                                codec::deliver_summary(esm_class, data_coding, &message);
+                            let _ = r_event_tx.send(SmppEvent::Deliver {
+                                src,
+                                dst,
+                                text,
+                                summary,
+                                raw,
+                            });
                             let resp = codec::encode_deliver_sm_resp(seq, 0, "");
                             let _ = write_pdu(&r_shared, &resp);
                         }
                         Ok(Pdu::EnquireLink { seq }) => {
                             let resp = codec::encode_enquire_link_resp(seq);
                             let _ = write_pdu(&r_shared, &resp);
+                            let _ = r_event_tx
+                                .send(SmppEvent::Log(format!("心跳请求 seq={seq} | PDU: {raw}")));
                         }
                         Ok(Pdu::Unbind { seq }) => {
                             let resp = codec::encode_unbind_resp(seq);
                             let _ = write_pdu(&r_shared, &resp);
                             r_closed.store(true, Ordering::SeqCst);
+                            let _ = r_event_tx
+                                .send(SmppEvent::Log(format!("对端解绑请求 seq={seq} | PDU: {raw}")));
                             let _ = r_event_tx.send(SmppEvent::Disconnected("对端已解绑".into()));
                             shutdown_stream(&r_shared);
                             break;
                         }
-                        Ok(Pdu::SubmitSmResp { seq, status, message_id }) => {
-                            if status != 0 {
-                                // 失败响应附原始 PDU hex，便于定位网关返回内容
-                                let _ = r_event_tx.send(SmppEvent::Log(format!(
-                                    "失败响应 hex: {}",
-                                    hex_of(&frame)
-                                )));
-                            }
-                            let _ = r_event_tx.send(SmppEvent::SubmitResp { seq, status, message_id });
-                        }
-                        Ok(Pdu::SubmitMultiResp { seq, status, message_id, unsuccess }) => {
-                            let _ = r_event_tx.send(SmppEvent::SubmitMultiResp { seq, status, message_id, unsuccess });
-                        }
-                        Ok(Pdu::QuerySmResp { seq, status, message_id, final_date, message_state, .. }) => {
-                            let _ = r_event_tx.send(SmppEvent::QueryResp {
-                                seq, status, message_id, state: message_state, final_date,
+                        Ok(Pdu::SubmitSmResp {
+                            seq,
+                            status,
+                            message_id,
+                        }) => {
+                            let _ = r_event_tx.send(SmppEvent::SubmitResp {
+                                seq,
+                                status,
+                                message_id,
+                                raw,
                             });
                         }
-                        Ok(Pdu::CancelSmResp { seq, status, message_id }) => {
-                            let _ = r_event_tx.send(SmppEvent::CancelResp { seq, status, message_id });
+                        Ok(Pdu::SubmitMultiResp {
+                            seq,
+                            status,
+                            message_id,
+                            unsuccess,
+                        }) => {
+                            let _ = r_event_tx.send(SmppEvent::SubmitMultiResp {
+                                seq,
+                                status,
+                                message_id,
+                                unsuccess,
+                                raw,
+                            });
                         }
-                        Ok(Pdu::ReplaceSmResp { seq, status, message_id }) => {
-                            let _ = r_event_tx.send(SmppEvent::ReplaceResp { seq, status, message_id });
+                        Ok(Pdu::QuerySmResp {
+                            seq,
+                            status,
+                            message_id,
+                            final_date,
+                            message_state,
+                            ..
+                        }) => {
+                            let _ = r_event_tx.send(SmppEvent::QueryResp {
+                                seq,
+                                status,
+                                message_id,
+                                state: message_state,
+                                final_date,
+                                raw,
+                            });
                         }
-                        Ok(Pdu::DataSmResp { seq, status, message_id }) => {
-                            let _ = r_event_tx.send(SmppEvent::DataResp { seq, status, message_id });
+                        Ok(Pdu::CancelSmResp {
+                            seq,
+                            status,
+                            message_id,
+                        }) => {
+                            let _ = r_event_tx.send(SmppEvent::CancelResp {
+                                seq,
+                                status,
+                                message_id,
+                                raw,
+                            });
                         }
-                        Ok(Pdu::BroadcastSmResp { seq, status, message_id }) => {
-                            let _ = r_event_tx.send(SmppEvent::BroadcastResp { seq, status, message_id });
+                        Ok(Pdu::ReplaceSmResp {
+                            seq,
+                            status,
+                            message_id,
+                        }) => {
+                            let _ = r_event_tx.send(SmppEvent::ReplaceResp {
+                                seq,
+                                status,
+                                message_id,
+                                raw,
+                            });
+                        }
+                        Ok(Pdu::DataSmResp {
+                            seq,
+                            status,
+                            message_id,
+                        }) => {
+                            let _ = r_event_tx.send(SmppEvent::DataResp {
+                                seq,
+                                status,
+                                message_id,
+                                raw,
+                            });
+                        }
+                        Ok(Pdu::BroadcastSmResp {
+                            seq,
+                            status,
+                            message_id,
+                        }) => {
+                            let _ = r_event_tx.send(SmppEvent::BroadcastResp {
+                                seq,
+                                status,
+                                message_id,
+                                raw,
+                            });
                         }
                         Ok(Pdu::BindResp { status, seq, .. }) => {
                             let _ = r_event_tx.send(SmppEvent::Log(format!(
-                                "bind_resp seq={seq} status=0x{status:08X}"
+                                "bind_resp seq={seq} status=0x{status:08X} | PDU: {raw}"
                             )));
                         }
-                        Ok(Pdu::EnquireLinkResp) => {
-                            let _ = r_event_tx.send(SmppEvent::Log("心跳响应".into()));
+                        Ok(Pdu::EnquireLinkResp { seq }) => {
+                            let _ = r_event_tx
+                                .send(SmppEvent::Log(format!("心跳响应 seq={seq} | PDU: {raw}")));
                         }
-                        Ok(Pdu::UnbindResp) => {}
+                        Ok(Pdu::UnbindResp) => {
+                            let _ = r_event_tx
+                                .send(SmppEvent::Log(format!("解绑响应 | PDU: {raw}")));
+                        }
                         Err(e) => {
                             r_closed.store(true, Ordering::SeqCst);
-                            let _ = r_event_tx.send(SmppEvent::Disconnected(format!("协议错误: {e}")));
+                            let _ = r_event_tx.send(SmppEvent::Log(format!("接收 PDU: {raw}")));
+                            let _ =
+                                r_event_tx.send(SmppEvent::Disconnected(format!("协议错误: {e}")));
                             shutdown_stream(&r_shared);
                             break;
                         }
@@ -409,7 +637,8 @@ fn run_session(
                 Err(ReadError::Timeout) => {
                     if last_inbound.elapsed() > Duration::from_secs(60) {
                         r_closed.store(true, Ordering::SeqCst);
-                        let _ = r_event_tx.send(SmppEvent::Disconnected("心跳超时（60s 无响应）".into()));
+                        let _ = r_event_tx
+                            .send(SmppEvent::Disconnected("心跳超时（60s 无响应）".into()));
                         shutdown_stream(&r_shared);
                         break;
                     }
@@ -436,66 +665,132 @@ fn run_session(
     loop {
         match cmd_rx.recv_timeout(Duration::from_secs(15)) {
             Ok(SmppCommand::Submit(p, cmd_seq)) => {
-                let log = format!("已发送 SubmitSM seq={cmd_seq} dst={} len={}", p.dst, p.payload.len());
-                if send_and_log(&shared, &event_tx, &closed, codec::encode_submit_sm(cmd_seq, &p), log) {
+                let log = format!(
+                    "SubmitSM seq={cmd_seq} dst={} len={}",
+                    p.dst,
+                    p.payload.len()
+                );
+                if send_and_log(
+                    &shared,
+                    &event_tx,
+                    &closed,
+                    codec::SUBMIT_SM,
+                    codec::encode_submit_sm(cmd_seq, &p),
+                    log,
+                ) {
                     break;
                 }
             }
             Ok(SmppCommand::SubmitMulti(p, cmd_seq)) => {
                 let log = format!(
-                    "已发送 SubmitMulti seq={cmd_seq} dests={} len={}",
+                    "SubmitMulti seq={cmd_seq} dests={} len={}",
                     p.dests.len(),
                     p.payload.len()
                 );
-                if send_and_log(&shared, &event_tx, &closed, codec::encode_submit_multi(cmd_seq, &p), log) {
+                if send_and_log(
+                    &shared,
+                    &event_tx,
+                    &closed,
+                    codec::SUBMIT_MULTI,
+                    codec::encode_submit_multi(cmd_seq, &p),
+                    log,
+                ) {
                     break;
                 }
             }
             Ok(SmppCommand::DataSm(p, cmd_seq)) => {
-                let log = format!("已发送 DataSM seq={cmd_seq} dst={}", p.dst);
-                if send_and_log(&shared, &event_tx, &closed, codec::encode_data_sm(cmd_seq, &p), log) {
+                let log = format!("DataSM seq={cmd_seq} dst={}", p.dst);
+                if send_and_log(
+                    &shared,
+                    &event_tx,
+                    &closed,
+                    codec::DATA_SM,
+                    codec::encode_data_sm(cmd_seq, &p),
+                    log,
+                ) {
                     break;
                 }
             }
             Ok(SmppCommand::QuerySm(p, cmd_seq)) => {
-                let log = format!("已发送 QuerySM seq={cmd_seq} id={}", p.message_id);
-                if send_and_log(&shared, &event_tx, &closed, codec::encode_query_sm(cmd_seq, &p), log) {
+                let log = format!("QuerySM seq={cmd_seq} id={}", p.message_id);
+                if send_and_log(
+                    &shared,
+                    &event_tx,
+                    &closed,
+                    codec::QUERY_SM,
+                    codec::encode_query_sm(cmd_seq, &p),
+                    log,
+                ) {
                     break;
                 }
             }
             Ok(SmppCommand::CancelSm(p, cmd_seq)) => {
-                let log = format!("已发送 CancelSM seq={cmd_seq} id={}", p.message_id);
-                if send_and_log(&shared, &event_tx, &closed, codec::encode_cancel_sm(cmd_seq, &p), log) {
+                let log = format!("CancelSM seq={cmd_seq} id={}", p.message_id);
+                if send_and_log(
+                    &shared,
+                    &event_tx,
+                    &closed,
+                    codec::CANCEL_SM,
+                    codec::encode_cancel_sm(cmd_seq, &p),
+                    log,
+                ) {
                     break;
                 }
             }
             Ok(SmppCommand::ReplaceSm(p, cmd_seq)) => {
-                let log = format!("已发送 ReplaceSM seq={cmd_seq} id={}", p.message_id);
-                if send_and_log(&shared, &event_tx, &closed, codec::encode_replace_sm(cmd_seq, &p), log) {
+                let log = format!("ReplaceSM seq={cmd_seq} id={}", p.message_id);
+                if send_and_log(
+                    &shared,
+                    &event_tx,
+                    &closed,
+                    codec::REPLACE_SM,
+                    codec::encode_replace_sm(cmd_seq, &p),
+                    log,
+                ) {
                     break;
                 }
             }
             Ok(SmppCommand::BroadcastSm(p, cmd_seq)) => {
                 let log = format!(
-                    "已发送 BroadcastSM seq={cmd_seq} src={} len={}",
+                    "BroadcastSM seq={cmd_seq} src={} len={}",
                     p.src,
                     p.payload.len()
                 );
-                if send_and_log(&shared, &event_tx, &closed, codec::encode_broadcast_sm(cmd_seq, &p), log) {
+                if send_and_log(
+                    &shared,
+                    &event_tx,
+                    &closed,
+                    codec::BROADCAST_SM,
+                    codec::encode_broadcast_sm(cmd_seq, &p),
+                    log,
+                ) {
                     break;
                 }
             }
             Ok(SmppCommand::Unbind) => {
-                let unbind_seq = seq.fetch_add(1, Ordering::SeqCst);
+                let unbind_seq = alloc_seq(&seq);
                 let frame = codec::encode_unbind(unbind_seq);
-                let _ = write_pdu(&shared, &frame);
+                if write_pdu(&shared, &frame).is_ok() {
+                    // 解绑请求同样未走 send_and_log，补发 Sent 以计入发送统计
+                    let _ = event_tx.send(SmppEvent::Sent {
+                        text: format!("Unbind seq={unbind_seq} | PDU: {}", hex_of(&frame)),
+                        cmd: codec::UNBIND,
+                    });
+                }
                 notify(&event_tx, &closed, "已断开".into());
                 break;
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                let ping_seq = seq.fetch_add(1, Ordering::SeqCst);
-                if write_pdu(&shared, &codec::encode_enquire_link(ping_seq)).is_err() {
-                    notify(&event_tx, &closed, "连接中断".into());
+                let ping_seq = alloc_seq(&seq);
+                let log = format!("EnquireLink seq={ping_seq}");
+                if send_and_log(
+                    &shared,
+                    &event_tx,
+                    &closed,
+                    codec::ENQUIRE_LINK,
+                    codec::encode_enquire_link(ping_seq),
+                    log,
+                ) {
                     break;
                 }
             }
@@ -517,14 +812,17 @@ fn send_and_log(
     shared: &SharedStream,
     event_tx: &Sender<SmppEvent>,
     closed: &AtomicBool,
+    cmd: u32,
     frame: Vec<u8>,
     log: String,
 ) -> bool {
     match write_pdu(shared, &frame) {
         Ok(()) => {
-            let _ = event_tx.send(SmppEvent::Log(log));
-            // 附带原始 PDU hex（截断），便于与服务方对照排查
-            let _ = event_tx.send(SmppEvent::Log(format!("PDU: {}", hex_of(&frame))));
+            // 语义日志与原始 PDU 合并为一行
+            let _ = event_tx.send(SmppEvent::Sent {
+                text: format!("{log} | PDU: {}", hex_of(&frame)),
+                cmd,
+            });
             false
         }
         Err(e) => {
@@ -534,14 +832,20 @@ fn send_and_log(
     }
 }
 
-/// 原始字节 hex（最多 64 字节，超出省略）
+/// 取 PDU 头中的 command_id（第 5..9 字节，含 command_length 前缀）
+fn frame_cmd(frame: &[u8]) -> u32 {
+    if frame.len() >= 8 {
+        u32::from_be_bytes([frame[4], frame[5], frame[6], frame[7]])
+    } else {
+        0
+    }
+}
+
+/// 原始字节 hex（完整输出，便于与服务方逐字段核对）
 fn hex_of(bytes: &[u8]) -> String {
-    let n = bytes.len().min(64);
-    let mut s = bytes[..n].iter().fold(String::new(), |acc, b| {
-        acc + &format!("{b:02X} ")
-    });
-    if bytes.len() > n {
-        s.push_str(&format!("…（共 {} 字节）", bytes.len()));
+    let mut s = String::with_capacity(bytes.len() * 3);
+    for b in bytes {
+        s.push_str(&format!("{b:02X} "));
     }
     s.trim_end().to_string()
 }

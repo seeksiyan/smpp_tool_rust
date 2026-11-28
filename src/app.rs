@@ -82,7 +82,10 @@ impl App {
             show_upgrade: false,
             smpp: SmppUi::from_persist(smpp_persist),
             check_url,
-            status: last_result.clone().map(Status::Done).unwrap_or(Status::Idle),
+            status: last_result
+                .clone()
+                .map(Status::Done)
+                .unwrap_or(Status::Idle),
             last_result,
             rx: None,
             config_path,
@@ -146,7 +149,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         // eframe 提供的 Ui 自身无背景色，用 central_panel 填充 panel_fill 底色
         egui::Frame::central_panel(ui.style())
-            .inner_margin(egui::Margin::same(12))
+            .inner_margin(egui::Margin::same(6))
             .show(ui, |ui| {
                 self.poll_result();
                 if self.smpp.take_dirty() {
@@ -193,7 +196,7 @@ impl App {
             .fill(theme::SURFACE)
             .stroke(egui::Stroke::new(1.0, theme::BORDER))
             .corner_radius(egui::CornerRadius::same(theme::RADIUS_CARD))
-            .inner_margin(egui::Margin::symmetric(16, 9))
+            .inner_margin(egui::Margin::symmetric(12, 6))
             .shadow(egui::epaint::Shadow {
                 offset: [0, 1],
                 blur: 3,
@@ -221,12 +224,9 @@ impl App {
                         }
                     });
 
-                    ui.with_layout(
-                        egui::Layout::right_to_left(egui::Align::Center),
-                        |ui| {
-                            self.smpp.header_status(ui);
-                        },
-                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        self.smpp.header_status(ui);
+                    });
                 });
             });
     }
@@ -247,14 +247,11 @@ impl App {
                 );
                 theme::caption(ui, &format!("当前版本 v{}", updater::CURRENT_VERSION));
             });
-            ui.with_layout(
-                egui::Layout::right_to_left(egui::Align::Min),
-                |ui| {
-                    if theme::button(ui, "关闭", BtnKind::Ghost, 0.0, true).clicked() {
-                        self.show_upgrade = false;
-                    }
-                },
-            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
+                if theme::button(ui, "关闭", BtnKind::Ghost, 0.0, true).clicked() {
+                    self.show_upgrade = false;
+                }
+            });
         });
         theme::divider(ui, 10.0);
 
